@@ -1,6 +1,6 @@
 # Dynamic linking and loadable modules
 
-Status: design proposal. Baseline: `ede75d3`.
+Status: design proposal. Baseline: `e05850c`.
 
 ## Current linker model
 
