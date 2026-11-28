@@ -13,6 +13,7 @@ Start with [LEARN.md](LEARN.md) for a technical introduction. Use [SYNTAX.md](SY
 | Study small programs | [EXAMPLES.md](EXAMPLES.md) |
 | Understand compiler flags | [../README.md](../README.md) |
 | Read the binary interface | [standart-46.md](standart-46.md) |
+| Understand dynamic modules | [DYNAMIC_LINKING.md](DYNAMIC_LINKING.md) |
 | Deep reference | [WANDCBIBLE.md](WANDCBIBLE.md) |
 | Compact agent handoff | [AGENT_REFERENCE.md](AGENT_REFERENCE.md) |
 
@@ -29,6 +30,7 @@ Start with [LEARN.md](LEARN.md) for a technical introduction. Use [SYNTAX.md](SY
 | [EXAMPLES.md](EXAMPLES.md) | Example catalog. |
 | [WANDCBIBLE.md](WANDCBIBLE.md) | Comprehensive reference book. |
 | [standart-46.md](standart-46.md) | Standard 4/6 binary format. |
+| [DYNAMIC_LINKING.md](DYNAMIC_LINKING.md) | Current linker model and dynamic-module design. |
 
 ## Editorial rule
 
