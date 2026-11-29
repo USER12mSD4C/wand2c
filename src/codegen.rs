@@ -111,6 +111,7 @@ pub fn compile_program(
             2 => "x86 backend ran out of memory".to_string(),
             3 => "x86 backend hit its recursion limit".to_string(),
             4 => "hosted P46 format requires a main function".to_string(),
+            5 => "dynamic jmpto needs -p46 or an object/module format; static output cannot resolve __wand_jmpto_loader".to_string(),
             _ => "x86 backend rejected the serialized program".to_string(),
         });
     }

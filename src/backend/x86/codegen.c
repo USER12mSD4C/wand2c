@@ -8502,6 +8502,15 @@ WandCompileResult wand_x86_compile_program(
         compile_function(g, f);
     }
 
+    if (format == WAND_OUTPUT_PROGRAM || format == WAND_OUTPUT_RAW ||
+        format == WAND_OUTPUT_KERNEL) {
+        for (size_t i = 0; i < g->call_patches.n; i++) {
+            if (wstr_eq_c(g->call_patches.v[i].target, "__wand_jmpto_loader")) {
+                cue_error(5);
+            }
+        }
+    }
+
     if (format == WAND_OUTPUT_OBJECT || format == WAND_OUTPUT_HOSTED_P46) {
         build_relocatable_elf(g, &global);
     } else {
