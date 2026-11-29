@@ -3752,13 +3752,15 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                     emit_mov_imm64(b, 7, 0);
                 }
                 /* rdi = module name, rsi = args (none), rdx = 0,
-                 * rcx = one result slot, r8 = 1. Keep rsp 16-byte aligned. */
-                static const uint8_t alloc_slots[] = {0x48, 0x83, 0xEC, 0x10};
+                 * rcx = one result slot, r8 = 1. Wand prologues leave rsp
+                 * 8 mod 16, so an odd 8-byte allocation realigns the C ABI
+                 * call site. */
+                static const uint8_t alloc_slots[] = {0x48, 0x83, 0xEC, 0x18};
                 static const uint8_t mov_rsi_rsp[] = {0x48, 0x89, 0xE6};
                 static const uint8_t xor_edx[] = {0x48, 0x31, 0xD2};
                 static const uint8_t lea_rcx_slot[] = {0x48, 0x8D, 0x48, 0x08};
                 static const uint8_t load_rax_slot[] = {0x48, 0x8B, 0x44, 0x24, 0x08};
-                static const uint8_t free_slots[] = {0x48, 0x83, 0xC4, 0x10};
+                static const uint8_t free_slots_24[] = {0x48, 0x83, 0xC4, 0x18};
                 buf_bytes(b, alloc_slots, sizeof(alloc_slots));
                 buf_bytes(b, mov_rsi_rsp, sizeof(mov_rsi_rsp));
                 buf_bytes(b, xor_edx, sizeof(xor_edx));
@@ -3766,7 +3768,7 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                 emit_mov_imm64(b, 8, 1);
                 emit_call_patch(g, wstr_lit("__wand_jmpto_loader"));
                 buf_bytes(b, load_rax_slot, sizeof(load_rax_slot));
-                buf_bytes(b, free_slots, sizeof(free_slots));
+                buf_bytes(b, free_slots_24, sizeof(free_slots_24));
                 move_rax_to_reg(b, reg);
                 return;
             }
@@ -6405,8 +6407,10 @@ static void compile_dynamic_jmpto(Gen* g, WStmt* s, int variable_module) {
     size_t arg_count = arg_names.n < 6 ? arg_names.n : 6;
     size_t result_count = result_targets.n < 4 ? result_targets.n : 4;
     size_t slot_count = arg_count + result_count;
-    if (slot_count == 0) slot_count = 2;
-    slot_count = (slot_count + 1) & ~(size_t)1; /* keep rsp 16-byte aligned */
+    if (slot_count == 0) slot_count = 1;
+    /* Wand prologues leave rsp 8 mod 16 at call sites. An odd number of
+     * 8-byte slots realigns the stack for hosted C ABI callees. */
+    slot_count |= 1;
     size_t slot_bytes = slot_count * 8u;
 
     buf_u8(b, 0x48); buf_u8(b, 0x81); buf_u8(b, 0xEC);
