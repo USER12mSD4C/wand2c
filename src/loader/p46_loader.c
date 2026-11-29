@@ -191,6 +191,7 @@ static WandP46Status make_trampoline(WandP46Module* m, const char* name,
 }
 
 static WandP46Status resolve_registered_export(WandP46Module* caller,
+                                               const char* requested_module,
                                                const char* name,
                                                uint32_t version,
                                                uintptr_t* out);
@@ -220,7 +221,8 @@ static WandP46Status resolve_symbol(WandP46Module* m, const char* name,
             return make_trampoline(m, name, (uintptr_t)fn, out);
         }
     }
-    return resolve_registered_export(m, name, version, out);
+    return resolve_registered_export(m, import_module_for(m, name), name,
+                                     version, out);
 }
 
 static WandP46Status check_dependencies(WandP46Module* m) {
@@ -618,28 +620,48 @@ WandP46Status wand_p46_register_path(const char* name, const char* path,
 
 /* Registered modules also act as versioned service providers. A caller's
  * import can bind directly to an export in another registered module without
- * rebuilding the caller or installing a host resolver. */
+ * rebuilding the caller or installing a host resolver. A named import
+ * (`#import <mathlib>`) binds only to a provider registered under that name;
+ * the default `libc.ko` import still accepts any registered provider. */
 static WandP46Status resolve_registered_export(WandP46Module* caller,
+                                               const char* requested_module,
                                                const char* name,
                                                uint32_t version,
                                                uintptr_t* out) {
     int denied = 0;
+    int version_mismatch = 0;
     if (!name || !out) return WAND_P46_ERR_UNRESOLVED_SYMBOL;
+
+    int named = requested_module && strcmp(requested_module, "libc.ko") != 0;
     for (size_t i = 0; i < WAND_JMPTO_MAX; i++) {
         WandP46Module* module = g_jmpto_registry[i].module;
+        const char* provider = g_jmpto_registry[i].name;
         uint64_t address = 0;
-        if (!module) continue;
-        if (find_export(module, name, version, &address) != WAND_P46_OK) continue;
-        if (caller && caller->options.capability &&
-            caller->options.capability(g_jmpto_registry[i].name, name, version,
-                                       caller->options.ctx) != 0) {
-            denied = 1;
-            continue;
+        WandP46Status found;
+        if (!module || !provider) continue;
+        if (named && strcmp(provider, requested_module) != 0) continue;
+
+        found = find_export(module, name, version, &address);
+        if (found == WAND_P46_OK) {
+            if (caller && caller->options.capability &&
+                caller->options.capability(provider, name, version,
+                                           caller->options.ctx) != 0) {
+                denied = 1;
+                continue;
+            }
+            *out = module->base + (uintptr_t)address;
+            return WAND_P46_OK;
         }
-        *out = module->base + (uintptr_t)address;
-        return WAND_P46_OK;
+        if (found == WAND_P46_ERR_UNRESOLVED_SYMBOL) {
+            uint64_t any_version = 0;
+            if (find_export(module, name, 0, &any_version) == WAND_P46_OK) {
+                version_mismatch = 1;
+            }
+        }
     }
-    return denied ? WAND_P46_ERR_CAPABILITY : WAND_P46_ERR_UNRESOLVED_SYMBOL;
+    if (denied) return WAND_P46_ERR_CAPABILITY;
+    if (version_mismatch) return WAND_P46_ERR_VERSION_MISMATCH;
+    return WAND_P46_ERR_UNRESOLVED_SYMBOL;
 }
 
 static WandP46Module* find_registered_module(const char* module_name) {
