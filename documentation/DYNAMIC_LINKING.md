@@ -47,8 +47,9 @@ ELF `.so` support is a later, hosted-only compatibility feature.
    `--format=hosted-p46`) emits an `ET_REL` object whose Wand entry is
    `wand_generated_main` and whose `main` is a C ABI shim. Link that object
    with `src/loader/p46_loader.c` (or `libwand_p46.a`); see
-   `loader/examples/hosted_jmpto_run.sh`. The default `-fp`, `-fo`, `-fr`, `-fk`,
-   and `-fw` outputs are unchanged.
+   `loader/examples/hosted_jmpto_run.sh`. Static `-fp`/`-fr`/`-fk` output now
+   fails clearly when a dynamic `jmpto` cannot be resolved, instead of leaving
+   a zero-displacement call. Default object and module outputs are unchanged.
 3. **Module discovery/registry (prototype)** — `__wand_jmpto_loader()` now
    checks explicit registrations first, then resolves a literal module name as
    a path relative to the current directory. Explicit
