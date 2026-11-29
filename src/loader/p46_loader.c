@@ -613,7 +613,6 @@ static WandP46Module* find_registered_module(const char* module_name) {
 static WandP46Module* auto_register_path(const char* module_name) {
     WandP46Status status;
     char relative[512];
-    WandP46Module* module;
 
     if (!module_name || !*module_name) return NULL;
     status = wand_p46_register_path(module_name, module_name, NULL);
