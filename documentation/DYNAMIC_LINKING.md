@@ -66,8 +66,12 @@ ELF `.so` support is a later, hosted-only compatibility feature.
    replaces the provider without rebuilding the caller, and
    `wand_p46_unregister()` removes it. A caller can install a
    `WandP46CapabilityFn` to allow or deny bindings to registered providers;
-   denials produce `WAND_P46_ERR_CAPABILITY`. See
-   `probes/wexp/service_probe.c`. Kernel mechanisms remain static.
+   denials produce `WAND_P46_ERR_CAPABILITY`. A named import (for example
+   `#import "mathlib"`) binds only to a provider registered under that name;
+   the default `libc.ko` import still accepts any provider. An older export
+   version produces `WAND_P46_ERR_VERSION_MISMATCH`. See
+   `probes/wexp/service_probe.c` and `probes/wexp/named_service_probe.c`.
+   Kernel mechanisms remain static.
 6. **Optional ELF shared libraries** — new output formats, `ET_DYN`,
    `PT_DYNAMIC`, `.dynsym`, `.got`, `.plt`, `.rela.dyn`, real linker integration,
    and explicit interposition rules. Hosted only.
