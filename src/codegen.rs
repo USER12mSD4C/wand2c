@@ -27,6 +27,7 @@ pub enum OutputFormat {
     Raw = 2,
     Kernel = 3,
     Wexp = 4,
+    HostedP46 = 5,
 }
 
 #[repr(C)]
@@ -109,6 +110,7 @@ pub fn compile_program(
         return Err(match error {
             2 => "x86 backend ran out of memory".to_string(),
             3 => "x86 backend hit its recursion limit".to_string(),
+            4 => "hosted P46 format requires a main function".to_string(),
             _ => "x86 backend rejected the serialized program".to_string(),
         });
     }

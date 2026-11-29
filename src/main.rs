@@ -117,6 +117,9 @@ fn main() {
         } else if args[i] == "-fw" {
             select_format(&mut output_format, OutputFormat::Wexp);
             i += 1;
+        } else if args[i] == "-p46" || args[i] == "--p46-host" {
+            select_format(&mut output_format, OutputFormat::HostedP46);
+            i += 1;
         } else if args[i] == "--entry" {
             if i + 1 < args.len() {
                 entry_name = Some(args[i + 1].clone());
@@ -163,7 +166,9 @@ fn main() {
         std::process::exit(1);
     }
 
-    if (output_format == OutputFormat::Program || output_format == OutputFormat::Wexp)
+    if (output_format == OutputFormat::Program
+        || output_format == OutputFormat::Wexp
+        || output_format == OutputFormat::HostedP46)
         && entry_name.is_some()
     {
         eprintln!("\x1b[31;1merror\x1b[0m: --entry is not allowed for program or wexp format.");
@@ -193,7 +198,9 @@ fn main() {
         };
     }
 
-    if !had_explicit_output && output_format == OutputFormat::Object {
+    if !had_explicit_output
+        && (output_format == OutputFormat::Object || output_format == OutputFormat::HostedP46)
+    {
         let first_file = &input_files[0];
         final_output = if let Some(pos) = first_file.rfind('.') {
             format!("{}.o", &first_file[..pos])
@@ -460,9 +467,9 @@ fn main() {
     }
 
     match output_format {
-        OutputFormat::Program => {
+        OutputFormat::Program | OutputFormat::HostedP46 => {
             if !program.use_os {
-                eprintln!("\x1b[31;1merror\x1b[0m: program format requires sc.true.");
+                eprintln!("\x1b[31;1merror\x1b[0m: hosted formats require sc.true.");
                 std::process::exit(1);
             }
         }
@@ -477,7 +484,9 @@ fn main() {
 
     if output_format != OutputFormat::Object {
         let required_entry = match output_format {
-            OutputFormat::Program | OutputFormat::Wexp => "main".to_string(),
+            OutputFormat::Program | OutputFormat::Wexp | OutputFormat::HostedP46 => {
+                "main".to_string()
+            }
             _ => entry_name.clone().unwrap_or_else(|| "main".to_string()),
         };
 
@@ -648,6 +657,9 @@ fn main() {
             println!("      P46 sections   (types, exports, reflect, imports, deps)");
             println!("      vendor 100     (relocatable module image)");
             println!("      vendor 101     (module-relative relocations)");
+        } else if output_format == OutputFormat::HostedP46 {
+            println!("    \x1b[37;1mPacking hosted P46 object:\x1b[0m");
+            println!("      main -> wand_generated_main, C ABI main shim added");
         } else if output_format == OutputFormat::Program {
             println!("    \x1b[37;1mLinking ELF SHT Sections:\x1b[0m");
             println!("      .text          (0x400078) -> Executive payload");
@@ -956,6 +968,7 @@ fn print_usage() {
     println!("  -fr                  Same as --format=raw");
     println!("  -fk                  Same as --format=kernel");
     println!("  -fw                  Same as --format=wexp");
+    println!("  -p46, --p46-host     Opt-in hosted P46 object with a C ABI main shim");
     println!("  --entry <function>   Set entry function for raw or kernel format");
     println!();
     println!("Formats:");
@@ -964,6 +977,7 @@ fn print_usage() {
     println!("  raw                  Flat binary image");
     println!("  kernel               Freestanding kernel or kernel module image");
     println!("  wexp                 Dynamic execution module");
+    println!("  hosted-p46           Hosted object with C ABI main and jmpto loader");
 }
 
 fn parse_format_name(name: &str) -> Option<OutputFormat> {
@@ -973,6 +987,7 @@ fn parse_format_name(name: &str) -> Option<OutputFormat> {
         "raw" => Some(OutputFormat::Raw),
         "kernel" => Some(OutputFormat::Kernel),
         "wexp" => Some(OutputFormat::Wexp),
+        "hosted-p46" => Some(OutputFormat::HostedP46),
         _ => None,
     }
 }

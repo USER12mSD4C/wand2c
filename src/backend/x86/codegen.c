@@ -3224,6 +3224,7 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                         compile_expr(g, &section, reg, deref_ptr);
                     } else if (map_get_str(&g->function_offsets, e->str, &off)) {
                         if (g->format == WAND_OUTPUT_OBJECT ||
+                            g->format == WAND_OUTPUT_HOSTED_P46 ||
                             g->format == WAND_OUTPUT_WEXP) {
                             WStr fnkey = wstr_prefix("fn:", e->str);
                             emit_rip_relative_lea(g, reg, fnkey);
@@ -3232,6 +3233,7 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                         }
                     } else if (is_extern_func(g, e->str)) {
                         if (g->format == WAND_OUTPUT_OBJECT ||
+                            g->format == WAND_OUTPUT_HOSTED_P46 ||
                             g->format == WAND_OUTPUT_WEXP) {
                             WStr fnkey = wstr_prefix("fn:", e->str);
                             emit_rip_relative_lea(g, reg, fnkey);
@@ -3264,6 +3266,7 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                         compile_address(g, &section, reg);
                     } else if (map_get_str(&g->function_offsets, e->str, &off)) {
                         if (g->format == WAND_OUTPUT_OBJECT ||
+                            g->format == WAND_OUTPUT_HOSTED_P46 ||
                             g->format == WAND_OUTPUT_WEXP) {
                             WStr fnkey = wstr_prefix("fn:", e->str);
                             emit_rip_relative_lea(g, reg, fnkey);
@@ -8334,6 +8337,7 @@ static void emit_prologue(Gen* g, WandOutputFormat format, size_t* entry_patch) 
             break;
         }
         case WAND_OUTPUT_OBJECT:
+        case WAND_OUTPUT_HOSTED_P46:
             break;
         case WAND_OUTPUT_RAW:
             buf_u8(b, 0xE8);
@@ -8498,7 +8502,7 @@ WandCompileResult wand_x86_compile_program(
         compile_function(g, f);
     }
 
-    if (format == WAND_OUTPUT_OBJECT) {
+    if (format == WAND_OUTPUT_OBJECT || format == WAND_OUTPUT_HOSTED_P46) {
         build_relocatable_elf(g, &global);
     } else {
         finalize_output(g, &global, format, g->entry_name, entry_patch);
@@ -8764,6 +8768,22 @@ static void build_relocatable_elf(Gen* g, Buf* global_data) {
 
     WProgram* p = &g->prog;
 
+    /* Hosted P46 objects keep the Wand entry as wand_generated_main and add a
+     * tiny C ABI shim named main. The shim is a tail jump, so argc/argv/envp
+     * pass through untouched and no extra stack frame is needed. */
+    uint64_t hosted_shim_offset = 0;
+    if (g->format == WAND_OUTPUT_HOSTED_P46) {
+        uint64_t main_off = 0;
+        if (!map_get_str(&g->function_offsets, wstr_lit("main"), &main_off)) {
+            cue_error(4);
+        }
+        hosted_shim_offset = g->code.len;
+        buf_u8(&g->code, 0xE9);
+        size_t disp_pos = g->code.len;
+        buf_u32(&g->code, 0);
+        patch_rel32(&g->code, disp_pos, main_off, 0);
+    }
+
     Buf shstrtab = {0};
     Buf strtab = {0};
     Buf rela = {0};
@@ -8986,11 +9006,20 @@ static void build_relocatable_elf(Gen* g, Buf* global_data) {
             if (!map_get_str(&g->function_offsets, f->name, &off)) {
                 continue;
             }
-            uint32_t name_off = elf_strtab_insert(&strtab, &str_cache, f->name);
+            WStr symbol_name = f->name;
+            if (g->format == WAND_OUTPUT_HOSTED_P46 && wstr_eq_c(f->name, "main")) {
+                symbol_name = wstr_lit("wand_generated_main");
+            }
+            uint32_t name_off = elf_strtab_insert(&strtab, &str_cache, symbol_name);
             uint32_t idx = ELF_SYM_COUNT(symbols);
             elf_sym_push(&symbols, name_off, global_pass ? 18 : 2, 0, 1, off, 0);
             map_put_str(&func_sym, f->name, (uint64_t)idx);
         }
+    }
+
+    if (g->format == WAND_OUTPUT_HOSTED_P46) {
+        uint32_t name_off = elf_strtab_insert(&strtab, &str_cache, wstr_lit("main"));
+        elf_sym_push(&symbols, name_off, 18, 0, 1, hosted_shim_offset, 0);
     }
 
     WStr* undefined = NULL;
