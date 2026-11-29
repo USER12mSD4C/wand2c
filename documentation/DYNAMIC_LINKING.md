@@ -43,10 +43,10 @@ ELF `.so` support is a later, hosted-only compatibility feature.
 ## Planned phases
 
 1. **Contract documentation** — this document plus the OS-facing report.
-2. **Hosted `jmpto` linkage (prototype)** — no compiler flag yet; the opt-in is
-   a hosted link step. Compile the caller with `-fo`, rename its `main` to
-   `wand_generated_main`, and link it with `loader/examples/hosted_main.c` plus
-   `src/loader/p46_loader.c` (or `libwand_p46.a`). See
+2. **Hosted `jmpto` linkage (opt-in)** — `-p46` / `--p46-host` (or
+   `--format=hosted-p46`) emits an `ET_REL` object whose Wand entry is
+   `wand_generated_main` and whose `main` is a C ABI shim. Link that object
+   with `src/loader/p46_loader.c` (or `libwand_p46.a`); see
    `loader/examples/hosted_jmpto_run.sh`. The default `-fp`, `-fo`, `-fr`, `-fk`,
    and `-fw` outputs are unchanged.
 3. **Module discovery/registry (prototype)** — `__wand_jmpto_loader()` now
@@ -77,9 +77,9 @@ allocating an odd number of 8-byte slots:
 - statement form: slot count is forced odd instead of even.
 
 No other call site or function prologue changes, so static output and benchmark
-checksums stay untouched. The prototype example builds a `.wexp` worker, a
-hosted object, and a C entry shim; it expects exit status 66 from
-`(argc + 21) * 3` with `argc == 1`.
+checksums stay untouched. The `-p46` example builds a `.wexp` worker and a
+hosted object with its own C entry shim, then links only with `p46_loader.c`; it
+expects exit status 66 from `(argc + 21) * 3` with `argc == 1`.
 
 ## Safety rules
 

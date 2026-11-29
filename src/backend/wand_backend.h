@@ -9,7 +9,8 @@ typedef enum {
     WAND_OUTPUT_OBJECT = 1,
     WAND_OUTPUT_RAW = 2,
     WAND_OUTPUT_KERNEL = 3,
-    WAND_OUTPUT_WEXP = 4
+    WAND_OUTPUT_WEXP = 4,
+    WAND_OUTPUT_HOSTED_P46 = 5
 } WandOutputFormat;
 
 typedef struct {
