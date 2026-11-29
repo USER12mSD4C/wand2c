@@ -62,8 +62,11 @@ ELF `.so` support is a later, hosted-only compatibility feature.
    function address against its own `get_symbol()` result.
 5. **Shared libw services (first slice)** — `wand_p46_register()` modules now
    also serve as versioned export providers. A caller's import resolves to a
-   registered module export without a host resolver, and re-registering the
-   name replaces the provider without rebuilding the caller. See
+   registered module export without a host resolver; re-registering the name
+   replaces the provider without rebuilding the caller, and
+   `wand_p46_unregister()` removes it. A caller can install a
+   `WandP46CapabilityFn` to allow or deny bindings to registered providers;
+   denials produce `WAND_P46_ERR_CAPABILITY`. See
    `probes/wexp/service_probe.c`. Kernel mechanisms remain static.
 6. **Optional ELF shared libraries** — new output formats, `ET_DYN`,
    `PT_DYNAMIC`, `.dynsym`, `.got`, `.plt`, `.rela.dyn`, real linker integration,

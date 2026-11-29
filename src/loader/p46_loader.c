@@ -190,7 +190,8 @@ static WandP46Status make_trampoline(WandP46Module* m, const char* name,
     return WAND_P46_OK;
 }
 
-static WandP46Status resolve_registered_export(const char* name,
+static WandP46Status resolve_registered_export(WandP46Module* caller,
+                                               const char* name,
                                                uint32_t version,
                                                uintptr_t* out);
 
@@ -219,7 +220,7 @@ static WandP46Status resolve_symbol(WandP46Module* m, const char* name,
             return make_trampoline(m, name, (uintptr_t)fn, out);
         }
     }
-    return resolve_registered_export(name, version, out);
+    return resolve_registered_export(m, name, version, out);
 }
 
 static WandP46Status check_dependencies(WandP46Module* m) {
@@ -548,6 +549,7 @@ const char* wand_p46_status_string(WandP46Status status) {
         case WAND_P46_ERR_UNRESOLVED_SYMBOL: return "unresolved symbol";
         case WAND_P46_ERR_BAD_RELOCATION: return "bad relocation";
         case WAND_P46_ERR_TOO_MANY_ARGUMENTS: return "too many arguments";
+        case WAND_P46_ERR_CAPABILITY: return "service capability denied";
         default: return "unknown status";
     }
 }
@@ -581,6 +583,19 @@ WandP46Status wand_p46_register(const char* name, WandP46Module* module) {
     return WAND_P46_ERR_OUT_OF_MEMORY;
 }
 
+WandP46Status wand_p46_unregister(const char* name) {
+    if (!name) return WAND_P46_ERR_UNRESOLVED_SYMBOL;
+    for (size_t i = 0; i < WAND_JMPTO_MAX; i++) {
+        if (g_jmpto_registry[i].name && strcmp(g_jmpto_registry[i].name, name) == 0) {
+            free(g_jmpto_registry[i].name);
+            g_jmpto_registry[i].name = NULL;
+            g_jmpto_registry[i].module = NULL;
+            return WAND_P46_OK;
+        }
+    }
+    return WAND_P46_ERR_UNRESOLVED_SYMBOL;
+}
+
 WandP46Status wand_p46_register_path(const char* name, const char* path,
                                      const WandP46Options* options) {
     FILE* f = fopen(path, "rb");
@@ -604,19 +619,27 @@ WandP46Status wand_p46_register_path(const char* name, const char* path,
 /* Registered modules also act as versioned service providers. A caller's
  * import can bind directly to an export in another registered module without
  * rebuilding the caller or installing a host resolver. */
-static WandP46Status resolve_registered_export(const char* name,
+static WandP46Status resolve_registered_export(WandP46Module* caller,
+                                               const char* name,
                                                uint32_t version,
                                                uintptr_t* out) {
+    int denied = 0;
     if (!name || !out) return WAND_P46_ERR_UNRESOLVED_SYMBOL;
     for (size_t i = 0; i < WAND_JMPTO_MAX; i++) {
         WandP46Module* module = g_jmpto_registry[i].module;
         uint64_t address = 0;
         if (!module) continue;
         if (find_export(module, name, version, &address) != WAND_P46_OK) continue;
+        if (caller && caller->options.capability &&
+            caller->options.capability(g_jmpto_registry[i].name, name, version,
+                                       caller->options.ctx) != 0) {
+            denied = 1;
+            continue;
+        }
         *out = module->base + (uintptr_t)address;
         return WAND_P46_OK;
     }
-    return WAND_P46_ERR_UNRESOLVED_SYMBOL;
+    return denied ? WAND_P46_ERR_CAPABILITY : WAND_P46_ERR_UNRESOLVED_SYMBOL;
 }
 
 static WandP46Module* find_registered_module(const char* module_name) {

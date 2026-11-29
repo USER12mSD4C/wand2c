@@ -30,7 +30,8 @@ typedef enum {
     WAND_P46_ERR_NO_CONTINUATION = 16,
     WAND_P46_ERR_UNRESOLVED_SYMBOL = 17,
     WAND_P46_ERR_BAD_RELOCATION = 18,
-    WAND_P46_ERR_TOO_MANY_ARGUMENTS = 19
+    WAND_P46_ERR_TOO_MANY_ARGUMENTS = 19,
+    WAND_P46_ERR_CAPABILITY = 20
 } WandP46Status;
 
 typedef struct WandP46Module WandP46Module;
@@ -45,10 +46,17 @@ typedef int (*WandP46DependencyFn)(const char* name, uint32_t major,
                                    uint32_t minor, uint32_t patch,
                                    uint32_t build, void* ctx);
 
+/* Capability callback for registered service providers. Return 0 to allow the
+ * binding. Denied providers are skipped; if no provider is allowed, the load
+ * fails with WAND_P46_ERR_CAPABILITY. */
+typedef int (*WandP46CapabilityFn)(const char* provider, const char* symbol,
+                                   uint32_t version, void* ctx);
+
 typedef struct {
     WandP46ResolveFn resolve;
     WandP46DependencyFn dependency;
     void* ctx;
+    WandP46CapabilityFn capability;
 } WandP46Options;
 
 /* Load a flat Standard 4/6 continuation image. The input buffer is copied;
@@ -75,6 +83,7 @@ const char* wand_p46_status_string(WandP46Status status);
  * targets and versioned exports for imports from other modules. Registering
  * the same name again replaces the provider without rebuilding callers. */
 WandP46Status wand_p46_register(const char* name, WandP46Module* module);
+WandP46Status wand_p46_unregister(const char* name);
 WandP46Status wand_p46_register_path(const char* name, const char* path,
                                      const WandP46Options* options);
 uint64_t __wand_jmpto_loader(const char* module_name, uint64_t* args,
