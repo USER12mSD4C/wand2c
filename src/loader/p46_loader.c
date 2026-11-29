@@ -597,19 +597,47 @@ WandP46Status wand_p46_register_path(const char* name, const char* path,
     return wand_p46_register(name, m);
 }
 
+static WandP46Module* find_registered_module(const char* module_name) {
+    if (!module_name) return NULL;
+    for (size_t i = 0; i < WAND_JMPTO_MAX; i++) {
+        if (g_jmpto_registry[i].name && strcmp(g_jmpto_registry[i].name, module_name) == 0) {
+            return g_jmpto_registry[i].module;
+        }
+    }
+    return NULL;
+}
+
+/* Hosted convenience: a literal jmpto module name is also a path relative to
+ * the current directory. Explicit wand_p46_register()/register_path() calls
+ * still win because the registry is checked first. */
+static WandP46Module* auto_register_path(const char* module_name) {
+    WandP46Status status;
+    char relative[512];
+    WandP46Module* module;
+
+    if (!module_name || !*module_name) return NULL;
+    status = wand_p46_register_path(module_name, module_name, NULL);
+    if (status == WAND_P46_OK) return find_registered_module(module_name);
+    if (module_name[0] == '/' || module_name[0] == '.') return NULL;
+    if (snprintf(relative, sizeof(relative), "./%s", module_name) >= (int)sizeof(relative)) {
+        return NULL;
+    }
+    status = wand_p46_register_path(module_name, relative, NULL);
+    if (status != WAND_P46_OK) return NULL;
+    return find_registered_module(module_name);
+}
+
 uint64_t __wand_jmpto_loader(const char* module_name, uint64_t* args,
                              uint64_t argc, uint64_t* results,
                              uint64_t result_cap) {
-    if (!module_name) return 0;
-    for (size_t i = 0; i < WAND_JMPTO_MAX; i++) {
-        if (g_jmpto_registry[i].name && strcmp(g_jmpto_registry[i].name, module_name) == 0) {
-            size_t count = 0;
-            if (wand_p46_call(g_jmpto_registry[i].module, args, (size_t)argc, results,
-                              (size_t)result_cap, &count) != WAND_P46_OK) {
-                return 0;
-            }
-            return (uint64_t)count;
-        }
+    WandP46Module* module = find_registered_module(module_name);
+    size_t count = 0;
+
+    if (!module) module = auto_register_path(module_name);
+    if (!module) return 0;
+    if (wand_p46_call(module, args, (size_t)argc, results,
+                      (size_t)result_cap, &count) != WAND_P46_OK) {
+        return 0;
     }
-    return 0;
+    return (uint64_t)count;
 }
