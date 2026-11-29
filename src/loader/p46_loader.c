@@ -190,6 +190,10 @@ static WandP46Status make_trampoline(WandP46Module* m, const char* name,
     return WAND_P46_OK;
 }
 
+static WandP46Status resolve_registered_export(const char* name,
+                                               uint32_t version,
+                                               uintptr_t* out);
+
 static WandP46Status resolve_symbol(WandP46Module* m, const char* name,
                                     uint32_t version, uintptr_t* out) {
     if (!name || !*name) return WAND_P46_ERR_UNRESOLVED_SYMBOL;
@@ -215,7 +219,7 @@ static WandP46Status resolve_symbol(WandP46Module* m, const char* name,
             return make_trampoline(m, name, (uintptr_t)fn, out);
         }
     }
-    return WAND_P46_ERR_UNRESOLVED_SYMBOL;
+    return resolve_registered_export(name, version, out);
 }
 
 static WandP46Status check_dependencies(WandP46Module* m) {
@@ -595,6 +599,24 @@ WandP46Status wand_p46_register_path(const char* name, const char* path,
     free(buf);
     if (!m) return status;
     return wand_p46_register(name, m);
+}
+
+/* Registered modules also act as versioned service providers. A caller's
+ * import can bind directly to an export in another registered module without
+ * rebuilding the caller or installing a host resolver. */
+static WandP46Status resolve_registered_export(const char* name,
+                                               uint32_t version,
+                                               uintptr_t* out) {
+    if (!name || !out) return WAND_P46_ERR_UNRESOLVED_SYMBOL;
+    for (size_t i = 0; i < WAND_JMPTO_MAX; i++) {
+        WandP46Module* module = g_jmpto_registry[i].module;
+        uint64_t address = 0;
+        if (!module) continue;
+        if (find_export(module, name, version, &address) != WAND_P46_OK) continue;
+        *out = module->base + (uintptr_t)address;
+        return WAND_P46_OK;
+    }
+    return WAND_P46_ERR_UNRESOLVED_SYMBOL;
 }
 
 static WandP46Module* find_registered_module(const char* module_name) {

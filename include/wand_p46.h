@@ -71,7 +71,9 @@ void wand_p46_unload(WandP46Module* module);
 
 const char* wand_p46_status_string(WandP46Status status);
 
-/* Hosted convenience registry used by the `jmpto` fallback. */
+/* Named module registry. Registered modules supply both `jmpto` fallback
+ * targets and versioned exports for imports from other modules. Registering
+ * the same name again replaces the provider without rebuilding callers. */
 WandP46Status wand_p46_register(const char* name, WandP46Module* module);
 WandP46Status wand_p46_register_path(const char* name, const char* path,
                                      const WandP46Options* options);

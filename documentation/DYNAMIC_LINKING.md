@@ -60,8 +60,11 @@ ELF `.so` support is a later, hosted-only compatibility feature.
    emits relocations for imported symbols. `probes/wexp/base_probe.c` loads the
    same `fn_address.wexp` twice at different bases and checks each module's
    function address against its own `get_symbol()` result.
-5. **Shared libw services** — move policy/helper libraries into versioned P46
-   modules while kernel mechanisms stay static.
+5. **Shared libw services (first slice)** — `wand_p46_register()` modules now
+   also serve as versioned export providers. A caller's import resolves to a
+   registered module export without a host resolver, and re-registering the
+   name replaces the provider without rebuilding the caller. See
+   `probes/wexp/service_probe.c`. Kernel mechanisms remain static.
 6. **Optional ELF shared libraries** — new output formats, `ET_DYN`,
    `PT_DYNAMIC`, `.dynsym`, `.got`, `.plt`, `.rela.dyn`, real linker integration,
    and explicit interposition rules. Hosted only.
