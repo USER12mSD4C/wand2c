@@ -68,7 +68,7 @@ u64 n = 0;
 set(n*adr);
 ```
 
-In value context, `*i` and `*io` read the pointee. An `*i` **local** used as a
+In value context, `*i`, `*o`, and `*io` read the pointee. An `*i` **local** used as a
 pointer walker keeps its address in pointer arithmetic, comparisons, and bare
 truthiness, so `p = p + 1`, `p != end`, `if (p)`, and
 `match (p) { case end ... }` advance/compare/test addresses rather than pointee
@@ -120,7 +120,7 @@ u8* p2 = (u8*)addr;
 
 The language forbids implicit type conversions; use explicit casts at every narrowing or widening boundary. Do not rely on compiler tolerance for implicit narrowing.
 
-For `f64* x*i`, `x` names the `f64` object when an f64 value is required, so `x + 1.0` and `x + x` read the pointee. It remains a pointer in address context: `y = x` copies the address, `x != end` compares addresses, and `x = x + 8` advances the pointer. Pointer casts are address-context uses too: `(u64)x`, `(f64)x`, and `(u8*)x` start from the address, not the pointee.
+For `f64* x*i`, `f64* x*o`, or `f64* x*io`, `x` names the `f64` object when an f64 value is required, so `x + 1.0` and `x + x` read the pointee. It remains a pointer in address context: `y = x` copies the address and `x != end` compares addresses. An `*i` local used as a byte walker also advances with `x = x + 8`; an `*o` or `*io` variable names the pointee. Pointer casts are address-context uses too: `(u64)x`, `(f64)x`, and `(u8*)x` start from the address, not the pointee.
 
 ## 6. Control flow
 
@@ -151,7 +151,7 @@ extern fn other(u64 x) -> u64;  // defined elsewhere
 ```
 
 A pointer- or array-typed return slot preserves pointer identity; scalar return
-slots read through `*i`/`*io` value context as usual.
+slots read through `*i`/`*o`/`*io` value context as usual.
 
 Function `version N` suffixes are parsed but not implemented for ABI versioning; two definitions differing only in version collide. Struct/union `versionof` works.
 

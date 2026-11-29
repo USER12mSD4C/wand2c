@@ -2725,16 +2725,17 @@ static int is_float_expr(Gen* g, WExpr* e) {
     }
 }
 
-/* Strict f64-slot classification plus value-context extension: an input or
- * input/output variable declared as f64* names an f64 value when it is read,
- * but remains a pointer in address context (copies, comparisons, walks). */
+/* Strict f64-slot classification plus value-context extension: an input,
+ * output, or input/output variable declared as f64* names an f64 value when
+ * it is read, but remains a pointer in address context (copies, comparisons,
+ * walks). */
 static int is_f64_pointer_modifier_expr(Gen* g, WExpr* e) {
     if (!e || e->tag != 3) {
         return 0;
     }
     uint64_t access = 3;
     map_get_str(&g->local_access, e->str, &access);
-    if (access != 0 && access != 2) {
+    if (access != 0 && access != 1 && access != 2) {
         return 0;
     }
     WType* t = resolve_named_type(g, resolve_expr_type(g, e));
@@ -2985,10 +2986,10 @@ static int cast_operand_deref_flag(Gen* g, WExpr* operand, int deref_ptr) {
     return expr_deref_flag(g, operand, deref_ptr);
 }
 
-/* Float value context always reads through input/input-output variables,
- * including *i locals used as byte walkers. The generic helper keeps those
- * locals raw for pointer arithmetic and comparisons, which is not appropriate
- * when the value feeds f64 arithmetic. */
+/* Float value context always reads through input/output/input-output
+ * variables, including *i locals used as byte walkers. The generic helper
+ * keeps those locals raw for pointer arithmetic and comparisons, which is not
+ * appropriate when the value feeds f64 arithmetic. */
 static int float_value_deref_flag(Gen* g, WExpr* e, int deref_ptr) {
     if (!deref_ptr || !e || e->tag != 3) {
         return deref_ptr;
@@ -2999,7 +3000,7 @@ static int float_value_deref_flag(Gen* g, WExpr* e, int deref_ptr) {
     }
     uint64_t access = 3;
     map_get_str(&g->local_access, e->str, &access);
-    return (access == 0 || access == 2) ? 1 : deref_ptr;
+    return (access == 0 || access == 1 || access == 2) ? 1 : deref_ptr;
 }
 
 /* Pointer/array destinations preserve pointer identity: their source is
@@ -3009,7 +3010,7 @@ static int value_deref_flag(Gen* g, WType* t) {
     return (t && (t->tag == 10 || t->tag == 12)) ? 0 : 1;
 }
 
-/* An assignment to an input or input/output variable writes the pointed
+/* An assignment to an input/output/input-output variable writes the pointed
  * object, so its logical type is the pointee rather than the declared
  * pointer. A plain pointer destination still copies the address. */
 static int assignment_deref_flag(Gen* g, WExpr* target) {
@@ -3017,7 +3018,7 @@ static int assignment_deref_flag(Gen* g, WExpr* target) {
     if (target && target->tag == 3) {
         uint64_t access = 3;
         map_get_str(&g->local_access, target->str, &access);
-        if (access == 0 || access == 2) {
+        if (access == 0 || access == 1 || access == 2) {
             t = resolve_named_type(g, t);
             if (t && (t->tag == 10 || t->tag == 12)) {
                 t = resolve_named_type(g, t->inner);
@@ -3134,15 +3135,16 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                 WType* local_type = resolve_named_type(g, var_type);
                 if (local_type && local_type->tag == 12 && !is_param) {
                     emit_mem_op(b, 0x8D, reg, (uint32_t)off);
-                } else if ((access == 0 || access == 2) && deref_ptr &&
+                } else if ((access == 0 || access == 1 || access == 2) &&
+                           deref_ptr &&
                            !(g->suppress_deref_var.ptr &&
                              wstr_eq(g->suppress_deref_var, e->str))) {
-                    /* Input and input/output pointer parameters read through
-                     * the pointer only in value context. In address context
-                     * (deref_ptr=0) they must remain the pointer itself, so
-                     * they can be passed on to another function or indexed.
-                     * An assignment to a *i variable also needs the raw
-                     * pointer on its right-hand side. */
+                    /* Input/output/input-output pointer parameters read
+                     * through the pointer in value context. In address
+                     * context (deref_ptr=0) they must remain the pointer
+                     * itself, so they can be passed on or indexed. An
+                     * assignment to a *i variable also needs the raw pointer
+                     * on its right-hand side. */
                     emit_mem_load(b, reg, (uint32_t)off, 8, 0);
                     WType* elem_type = NULL;
                     if (local_type && (local_type->tag == 10 || local_type->tag == 12)) {
