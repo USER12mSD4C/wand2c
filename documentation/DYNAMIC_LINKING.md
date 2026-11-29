@@ -1,6 +1,7 @@
 # Dynamic linking and loadable modules
 
-Status: design proposal. Baseline: `e05850c`.
+Status: design proposal plus hosted prototype. Baseline: `decff54` (dynamic
+branch `b9fa5fa`).
 
 ## Current linker model
 
@@ -42,13 +43,17 @@ ELF `.so` support is a later, hosted-only compatibility feature.
 ## Planned phases
 
 1. **Contract documentation** — this document plus the OS-facing report.
-2. **Hosted `jmpto` linkage** — add an opt-in compiler mode that links generated
-   code with `libwand_p46.a`/`.so`; fail clearly when `jmpto` is used without
-   it. Unresolved calls must not remain zero-displacement calls
-   (`src/backend/x86/codegen.c:8353-8363`).
-3. **Module discovery/registry** — remove mandatory manual
-   `wand_p46_register_path()` plumbing (`src/loader/p46_loader.c:580-615`) for
-   simple hosted cases; keep explicit registration as an override.
+2. **Hosted `jmpto` linkage (prototype)** — no compiler flag yet; the opt-in is
+   a hosted link step. Compile the caller with `-fo`, rename its `main` to
+   `wand_generated_main`, and link it with `loader/examples/hosted_main.c` plus
+   `src/loader/p46_loader.c` (or `libwand_p46.a`). See
+   `loader/examples/hosted_jmpto_run.sh`. The default `-fp`, `-fo`, `-fr`, `-fk`,
+   and `-fw` outputs are unchanged.
+3. **Module discovery/registry (prototype)** — `__wand_jmpto_loader()` now
+   checks explicit registrations first, then resolves a literal module name as
+   a path relative to the current directory. Explicit
+   `wand_p46_register_path()` still overrides. This is hosted-only convenience;
+   the kernel path must register modules explicitly.
 4. **PIC-clean objects** — remove absolute `LOAD_BASE`/`0x400078` assumptions
    from module code (`src/backend/x86/codegen.c:30`, `3216-3233`, `8373-8402`)
    and prove the same `.wexp` loads at two different bases.
@@ -57,6 +62,22 @@ ELF `.so` support is a later, hosted-only compatibility feature.
 6. **Optional ELF shared libraries** — new output formats, `ET_DYN`,
    `PT_DYNAMIC`, `.dynsym`, `.got`, `.plt`, `.rela.dyn`, real linker integration,
    and explicit interposition rules. Hosted only.
+
+## Hosted prototype details
+
+The generated `-fo` object leaves `rsp` at `8 mod 16` at C call sites because
+Wand prologues force an odd multiple of 8 bytes of local space. Hosted C
+callees compiled with SSE stack assumptions can fault on that misalignment. The
+dynamic branch realigns only the two `__wand_jmpto_loader` call sequences by
+allocating an odd number of 8-byte slots:
+
+- expression form `jmpto(...)`: `sub rsp,0x18` / `add rsp,0x18`;
+- statement form: slot count is forced odd instead of even.
+
+No other call site or function prologue changes, so static output and benchmark
+checksums stay untouched. The prototype example builds a `.wexp` worker, a
+hosted object, and a C entry shim; it expects exit status 66 from
+`(argc + 21) * 3` with `argc == 1`.
 
 ## Safety rules
 

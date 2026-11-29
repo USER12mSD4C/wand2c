@@ -7,3 +7,4 @@ other
 loader/*.o
 loader/*.a
 loader/*.so
+loader/examples/*.wexp
