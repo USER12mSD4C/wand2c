@@ -54,9 +54,11 @@ ELF `.so` support is a later, hosted-only compatibility feature.
    a path relative to the current directory. Explicit
    `wand_p46_register_path()` still overrides. This is hosted-only convenience;
    the kernel path must register modules explicitly.
-4. **PIC-clean objects** — remove absolute `LOAD_BASE`/`0x400078` assumptions
-   from module code (`src/backend/x86/codegen.c:30`, `3216-3233`, `8373-8402`)
-   and prove the same `.wexp` loads at two different bases.
+4. **PIC-clean objects (verified)** — `LOAD_BASE` is only used for flat
+   program/raw/kernel images; `.wexp` keeps local addresses module-relative and
+   emits relocations for imported symbols. `probes/wexp/base_probe.c` loads the
+   same `fn_address.wexp` twice at different bases and checks each module's
+   function address against its own `get_symbol()` result.
 5. **Shared libw services** — move policy/helper libraries into versioned P46
    modules while kernel mechanisms stay static.
 6. **Optional ELF shared libraries** — new output formats, `ET_DYN`,
