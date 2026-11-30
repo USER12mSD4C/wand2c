@@ -562,6 +562,11 @@ const char* wand_p46_status_string(WandP46Status status) {
 
 #define WAND_JMPTO_MAX 32
 
+/* Hosted convenience: a named import can resolve `<name>.wexp` from
+ * WAND_P46_PATH (default: current directory). The guard prevents a service
+ * loaded this way from recursively autoloading its own imports. */
+static int g_service_autoload_depth;
+
 static struct {
     char* name;
     WandP46Module* module;
@@ -618,6 +623,24 @@ WandP46Status wand_p46_register_path(const char* name, const char* path,
     return wand_p46_register(name, m);
 }
 
+static void maybe_autoload_service(const char* module_name) {
+    if (!module_name || !*module_name || g_service_autoload_depth) return;
+    if (strcmp(module_name, "libc.ko") == 0 ||
+        strcmp(module_name, "wand.rt") == 0) {
+        return;
+    }
+    const char* dir = getenv("WAND_P46_PATH");
+    if (!dir || !*dir) dir = ".";
+    size_t need = strlen(dir) + strlen(module_name) + sizeof("/.wexp");
+    char* path = (char*)malloc(need);
+    if (!path) return;
+    snprintf(path, need, "%s/%s.wexp", dir, module_name);
+    g_service_autoload_depth++;
+    (void)wand_p46_register_path(module_name, path, NULL);
+    g_service_autoload_depth--;
+    free(path);
+}
+
 /* Registered modules also act as versioned service providers. A caller's
  * import can bind directly to an export in another registered module without
  * rebuilding the caller or installing a host resolver. A named import
@@ -630,9 +653,12 @@ static WandP46Status resolve_registered_export(WandP46Module* caller,
                                                uintptr_t* out) {
     int denied = 0;
     int version_mismatch = 0;
+    int attempted_autoload = 0;
     if (!name || !out) return WAND_P46_ERR_UNRESOLVED_SYMBOL;
 
     int named = requested_module && strcmp(requested_module, "libc.ko") != 0;
+retry:;
+    int provider_seen = 0;
     for (size_t i = 0; i < WAND_JMPTO_MAX; i++) {
         WandP46Module* module = g_jmpto_registry[i].module;
         const char* provider = g_jmpto_registry[i].name;
@@ -640,6 +666,7 @@ static WandP46Status resolve_registered_export(WandP46Module* caller,
         WandP46Status found;
         if (!module || !provider) continue;
         if (named && strcmp(provider, requested_module) != 0) continue;
+        provider_seen = 1;
 
         found = find_export(module, name, version, &address);
         if (found == WAND_P46_OK) {
@@ -658,6 +685,11 @@ static WandP46Status resolve_registered_export(WandP46Module* caller,
                 version_mismatch = 1;
             }
         }
+    }
+    if (named && !provider_seen && !attempted_autoload) {
+        attempted_autoload = 1;
+        maybe_autoload_service(requested_module);
+        goto retry;
     }
     if (denied) return WAND_P46_ERR_CAPABILITY;
     if (version_mismatch) return WAND_P46_ERR_VERSION_MISMATCH;
