@@ -1199,6 +1199,26 @@ static void emit_mov_imm64(Buf* b, uint8_t reg, uint64_t value) {
     }
 }
 
+/* lea dst, [base + disp] for 64-bit GPRs. Handles the SIB forms that rsp/r12
+ * bases require and the disp8/disp32 cases. */
+static void emit_lea_disp(Buf* b, uint8_t dst, uint8_t base, int32_t disp) {
+    uint8_t base_low = base & 7;
+    int use_sib = base_low == 4;
+    int mod = disp == 0 ? 0 : (disp >= -128 && disp <= 127 ? 1 : 2);
+    if (mod == 0 && base_low == 5) mod = 1; /* rbp/r13 need a displacement byte */
+    buf_u8(b, (uint8_t)(0x48 | (dst >= 8 ? 4 : 0) | (base >= 8 ? 1 : 0)));
+    buf_u8(b, 0x8D);
+    buf_u8(b, (uint8_t)((mod << 6) | ((dst & 7) << 3) | (use_sib ? 4 : base_low)));
+    if (use_sib) {
+        buf_u8(b, (uint8_t)(0x20 | base_low)); /* scale=0, no index, base */
+    }
+    if (mod == 1) {
+        buf_u8(b, (uint8_t)disp);
+    } else if (mod == 2) {
+        buf_u32(b, (uint32_t)disp);
+    }
+}
+
 static void emit_mem_op(Buf* b, uint8_t opcode, uint8_t reg, uint32_t offset) {
     uint8_t low = reg & 7;
     buf_u8(b, reg >= 8 ? 0x4C : 0x48);
@@ -3027,6 +3047,48 @@ static int simple_int_call_arg(Gen* g, WExpr* e, int depth) {
     return 0;
 }
 
+/* Emit a `var +/- literal` argument with a single lea instead of
+ * load/sub/mov. Only plain 64-bit values reach here (the caller has already
+ * matched simple_int_call_arg), so the arithmetic wraps exactly like the
+ * sub/add it replaces. Returns 1 when the argument was emitted. */
+static int try_emit_lea_arg(Gen* g, WExpr* e, uint8_t dst) {
+    if (!e || e->tag != 8 || !e->a || e->a->tag != 3 || !e->b ||
+        (e->b->tag != 0 && e->b->tag != 1)) {
+        return 0;
+    }
+    int is_add = wstr_eq_c(e->str, "OpAdd");
+    if (!is_add && !wstr_eq_c(e->str, "OpSub")) {
+        return 0;
+    }
+    int64_t lit;
+    if (e->b->tag == 0) {
+        if (e->b->num > 0x7fffffffULL) return 0;
+        lit = (int64_t)e->b->num;
+    } else {
+        lit = (int64_t)e->b->num;
+        if (lit < -0x7fffffffLL || lit > 0x7fffffffLL) return 0;
+    }
+    int64_t imm = is_add ? lit : -lit;
+    uint8_t base = 0;
+    if (reg_local_lookup(g, e->a->str, &base)) {
+        if (imm < -0x7fffffffLL || imm > 0x7fffffffLL) {
+            return 0;
+        }
+        emit_lea_disp(&g->code, dst, base, (int32_t)imm);
+        return 1;
+    }
+    uint64_t off = 0;
+    if (!map_get_str(&g->locals, e->a->str, &off)) {
+        return 0;
+    }
+    int64_t disp = -(int64_t)off + imm;
+    if (disp < -0x7fffffffLL || disp > 0x7fffffffLL) {
+        return 0;
+    }
+    emit_lea_disp(&g->code, dst, 5 /* rbp */, (int32_t)disp);
+    return 1;
+}
+
 /* Decide whether a binary/unary operand should keep the incoming pointer
  * dereference context. Plain *i locals are also used for pointer walkers
  * (`p = p + 1`), so they stay raw inside arithmetic; *i parameters and *io
@@ -4142,7 +4204,9 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                 if (param->access == 3 && pt &&
                     (pt->tag == 3 || pt->tag == 7) && type_size(g, pt) == 8 &&
                     simple_int_call_arg(g, e->args[0], 0)) {
-                    compile_expr(g, e->args[0], 7, 1);
+                    if (!try_emit_lea_arg(g, e->args[0], 7)) {
+                        compile_expr(g, e->args[0], 7, 1);
+                    }
                     uint32_t align_pad = 0;
                     if ((g->stack_depth % 16) != 0) {
                         buf_u8(b, 0x48); buf_u8(b, 0x83); buf_u8(b, 0xEC); buf_u8(b, 0x08);
@@ -4899,6 +4963,85 @@ static void collect_escaped_stmt_tree(Gen* g, WStmt** v, size_t n) {
     for (size_t i = 0; i < n; i++) {
         collect_escaped_stmt(g, v[i]);
     }
+}
+
+/* True when s declares another local with the parameter's name, assigns the
+ * parameter, or takes its address. A parameter pinned in a register is only
+ * safe while the register and the stack slot never diverge. */
+static int stmt_writes_or_shadows_name(WStmt* s, WStr name) {
+    if (!s) {
+        return 0;
+    }
+    if (s->tag == 8) {
+        return 1; /* raw asm can clobber any register */
+    }
+    if (s->tag == 0 && wstr_eq(s->name, name)) {
+        return 1; /* a redeclaration shadows the parameter */
+    }
+    if (s->tag == 1) {
+        for (size_t i = 0; i < s->expr_count; i++) {
+            WExpr* target = s->exprs[i];
+            if (target && target->tag == 3 && wstr_eq(target->str, name)) {
+                return 1;
+            }
+        }
+    }
+    WExpr* exprs[2] = {s->e1, s->e2};
+    for (size_t i = 0; i < 2; i++) {
+        if (expr_mentions_name(exprs[i], name, 1)) return 1;
+    }
+    for (size_t i = 0; i < s->expr_count; i++) {
+        if (expr_mentions_name(s->exprs[i], name, 1)) return 1;
+    }
+    for (size_t i = 0; i < s->return_count; i++) {
+        if (expr_mentions_name(s->returns[i].expr, name, 1)) return 1;
+    }
+    for (size_t i = 0; i < s->case_count; i++) {
+        if (expr_mentions_name(s->cases[i].expr, name, 1)) return 1;
+        for (size_t j = 0; j < s->cases[i].body_count; j++) {
+            if (stmt_writes_or_shadows_name(s->cases[i].body[j], name)) return 1;
+        }
+    }
+    if (stmt_writes_or_shadows_name(s->s1, name) ||
+        stmt_writes_or_shadows_name(s->s2, name)) {
+        return 1;
+    }
+    for (size_t i = 0; i < s->stmt1_count; i++) {
+        if (stmt_writes_or_shadows_name(s->stmts1[i], name)) return 1;
+    }
+    for (size_t i = 0; i < s->stmt2_count; i++) {
+        if (stmt_writes_or_shadows_name(s->stmts2[i], name)) return 1;
+    }
+    return 0;
+}
+
+/* A plain by-value 64-bit parameter can live in r12 for the whole function.
+ * r12 is callee-saved and already saved by the prologue, so the value survives
+ * recursive and ordinary calls. It is only handed out when nothing in the body
+ * writes, shadows, or addresses the parameter. */
+static int param_can_use_r12(Gen* g, WFunc* f, WParam* p, size_t param_index) {
+    if (f->is_irq || !p->name.ptr || p->access != 3) {
+        return 0;
+    }
+    WType* t = resolve_named_type(g, p->type);
+    if (!t || (t->tag != 3 && t->tag != 7 && t->tag != 10) ||
+        type_size(g, p->type) != 8) {
+        return 0;
+    }
+    if (map_has(&g->escaped_locals, p->name.ptr, p->name.len)) {
+        return 0;
+    }
+    for (size_t j = 0; j < f->param_count; j++) {
+        if (j != param_index && wstr_eq(f->params[j].name, p->name)) {
+            return 0; /* duplicate parameter name: the slot is shared */
+        }
+    }
+    for (size_t i = 0; i < f->body_count; i++) {
+        if (stmt_writes_or_shadows_name(f->body[i], p->name)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* A loop body cannot keep its induction variable in a caller-saved register
@@ -5830,6 +5973,8 @@ static int index_sib_ready(Gen* g, WExpr* e, uint8_t* base, uint8_t* index,
         !map_get_str(&g->local_access, e->b->str, &ia)) return 0;
     if (ba != 3 || ia != 3) return 0;
     if ((b & 7) == 5) return 0; /* mod=00 with base=101 needs disp32 */
+    if ((b & 7) == 4) return 0; /* mod=00 with base=100 means no base */
+    if ((i & 7) == 4) return 0; /* index=100 means no index */
     *base = b;
     *index = i;
     *scale_bits = scale;
@@ -7027,7 +7172,8 @@ static void compile_stmt(Gen* g, WStmt* s) {
                 const uint8_t ptr_regs[2] = {8, 12};
                 for (size_t pi = 0; pi < 2; pi++) {
                     WStr ptr_name = {0};
-                    if (try_bind_invariant_pointer(g, s->stmts1, s->stmt1_count,
+                    if (!reg_in_use(g, ptr_regs[pi]) &&
+                        try_bind_invariant_pointer(g, s->stmts1, s->stmt1_count,
                                                    ptr_regs[pi], skip, &ptr_name)) {
                         RegLocal r = {0};
                         r.name = ptr_name;
@@ -7115,7 +7261,8 @@ static void compile_stmt(Gen* g, WStmt* s) {
                 const uint8_t ptr_regs[2] = {8, 12};
                 for (size_t pi = 0; pi < 2; pi++) {
                     WStr ptr_name = {0};
-                    if (try_bind_invariant_pointer(g, s->stmts1, s->stmt1_count,
+                    if (!reg_in_use(g, ptr_regs[pi]) &&
+                        try_bind_invariant_pointer(g, s->stmts1, s->stmt1_count,
                                                    ptr_regs[pi], skip, &ptr_name)) {
                         RegLocal r = {0};
                         r.name = ptr_name;
@@ -8567,6 +8714,139 @@ static WType* pointer_type_for(Gen* g, WType* inner) {
     return t;
 }
 
+typedef struct {
+    WParam* p;
+    uint32_t off;
+    uint32_t var_size;
+    uint8_t is_float;
+    uint8_t reg_pos;
+    uint8_t on_stack;
+} ParamSlot;
+
+/* True when e only reads the named parameter plus constants. The leading
+ * guard is compiled before rbp is set up, so nothing else may be referenced
+ * and no call or address-of is allowed. */
+static int expr_preframe_safe(WExpr* e, WStr name) {
+    if (!e) {
+        return 1;
+    }
+    switch (e->tag) {
+        case 0: /* integer literal */
+        case 1: /* signed literal */
+        case 2: /* string literal */
+        case 11: /* float literal */
+        case 13: /* null */
+            return 1;
+        case 3: /* variable: only the pinned parameter */
+            return wstr_eq(e->str, name);
+        case 8: /* binary/unary operator */
+            return expr_preframe_safe(e->a, name) && expr_preframe_safe(e->b, name);
+        default:
+            return 0;
+    }
+}
+
+/* True when e touches no local variable (parameters included) and contains no
+ * call or address-of. Such an expression can run before the frame exists. */
+static int expr_preframe_no_local(Gen* g, WExpr* e) {
+    if (!e) {
+        return 1;
+    }
+    if (e->tag == 3) {
+        return !map_has(&g->locals, e->str.ptr, e->str.len);
+    }
+    if (e->tag == 4 || e->tag == 5 || e->tag == 9) {
+        return 0;
+    }
+    if (!expr_preframe_no_local(g, e->a) || !expr_preframe_no_local(g, e->b)) {
+        return 0;
+    }
+    for (size_t i = 0; i < e->arg_count; i++) {
+        if (!expr_preframe_no_local(g, e->args[i])) return 0;
+    }
+    return 1;
+}
+
+/* Statements that may run before the stack frame is built. Only straight-line
+ * code that never touches a local qualifies. */
+static int stmt_preframe_safe(Gen* g, WStmt* s) {
+    if (!s) {
+        return 1;
+    }
+    if (s->tag == 1) {
+        for (size_t i = 0; i < s->expr_count; i++) {
+            if (!expr_preframe_no_local(g, s->exprs[i])) return 0;
+        }
+        return expr_preframe_no_local(g, s->e1);
+    }
+    if (s->tag == 10) {
+        return expr_preframe_no_local(g, s->e1);
+    }
+    return 0;
+}
+
+/* Emit a leading `if (cond) return expr;` before the stack frame is built, so
+ * a recursive base case does not pay the prologue and epilogue. Straight-line
+ * statements before the guard that touch no locals run there too. Only the
+ * first parameter may be read by the guard; it is pinned to rdi for this block
+ * and rdi is saved across it so the prologue still sees the incoming value.
+ * Returns the number of leading body statements consumed, or 0. */
+static size_t try_emit_early_guard(Gen* g, WFunc* f) {
+    /* Exactly one parameter: only rdi has to survive the guard. With more
+     * parameters the prologue stores rsi/rdx/rcx/r8/r9/xmm0.. which the guard
+     * code could clobber before they are saved. */
+    if (f->is_irq || !f->has_body || f->body_count == 0 || f->param_count != 1) {
+        return 0;
+    }
+    size_t prefix = 0;
+    while (prefix < f->body_count && stmt_preframe_safe(g, f->body[prefix])) {
+        prefix++;
+    }
+    if (prefix >= f->body_count) {
+        return 0;
+    }
+    WStmt* s = f->body[prefix];
+    if (!s || s->tag != 2 || s->flag || s->stmt1_count != 1) {
+        return 0;
+    }
+    WStmt* ret = s->stmts1[0];
+    if (!ret || ret->tag != 6 || ret->return_count > 1) {
+        return 0;
+    }
+    WParam* p = &f->params[0];
+    if (p->access != 3 || !p->name.ptr) {
+        return 0;
+    }
+    WType* t = resolve_named_type(g, p->type);
+    if (!t || (t->tag != 3 && t->tag != 7 && t->tag != 10) ||
+        type_size(g, p->type) != 8) {
+        return 0;
+    }
+    if (!expr_preframe_safe(s->e1, p->name) ||
+        (ret->return_count == 1 && !expr_preframe_safe(ret->returns[0].expr, p->name))) {
+        return 0;
+    }
+    Buf* b = &g->code;
+    RegLocal rl = {0};
+    rl.name = p->name;
+    rl.reg = 7; /* rdi: incoming first integer argument */
+    RegLocalVec_push(&g->reg_locals, rl);
+    buf_u8(b, 0x57); /* push rdi: keep the incoming value across the guard */
+    for (size_t i = 0; i < prefix; i++) {
+        compile_stmt(g, f->body[i]);
+    }
+    size_t skip = compile_condition_jump(g, s->e1);
+    buf_u8(b, 0x5F); /* pop rdi */
+    if (ret->return_count == 1) {
+        compile_expr(g, ret->returns[0].expr, 0, return_deref_flag(g, 0));
+    }
+    buf_u8(b, 0xC3); /* ret: nothing has been pushed on this path */
+    patch_address(g, skip, (int32_t)(b->len - (skip + 4)));
+    buf_u8(b, 0x5F); /* pop rdi on the fall-through path */
+    g->reg_locals.n--;
+    return prefix + 1;
+}
+
 static void compile_function(Gen* g, WFunc* f) {
     g->locals.slots = NULL;
     g->local_access.slots = NULL;
@@ -8575,6 +8855,8 @@ static void compile_function(Gen* g, WFunc* f) {
     g->escaped_locals.slots = NULL;
     g->locals.len = g->local_access.len = g->local_types.len = g->local_is_param.len = 0;
     g->escaped_locals.len = 0;
+    size_t reg_local_base = g->reg_locals.n;
+    WStr bound_param = {0};
     g->next_offset = f->is_irq ? 16 : 24; /* leave rbp-16 for saved r12 */
     g->current_is_irq = f->is_irq;
     g->current_function = f;
@@ -8589,23 +8871,11 @@ static void compile_function(Gen* g, WFunc* f) {
     }
 
     Buf* b = &g->code;
-    if (f->is_irq) {
-        static const uint8_t push_irq[] = {0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41,
-                                           0x51, 0x41, 0x52, 0x41, 0x53, 0x41, 0x54, 0x41,
-                                           0x55, 0x41, 0x56, 0x41, 0x57};
-        buf_bytes(b, push_irq, sizeof(push_irq));
-    }
-    buf_u8(b, 0x55);
-    buf_u8(b, 0x48); buf_u8(b, 0x89); buf_u8(b, 0xE5);
-    buf_u8(b, 0x53);
-    if (!f->is_irq) {
-        buf_u8(b, 0x41); buf_u8(b, 0x54); /* push r12 */
-    }
 
-    size_t sub_rsp_offset = b->len;
-    buf_u8(b, 0x48); buf_u8(b, 0x81); buf_u8(b, 0xEC);
-    buf_u32(b, 0);
-
+    /* First pass: assign parameter slots and record where each value
+     * arrives. The stores are emitted after the optional pre-frame guard. */
+    ParamSlot* slots = (ParamSlot*)arena_alloc(
+        g_arena, (f->param_count ? f->param_count : 1) * sizeof(ParamSlot));
     size_t int_param_pos = 0;
     size_t float_param_pos = 0;
     size_t stack_param_pos = 0;
@@ -8644,22 +8914,69 @@ static void compile_function(Gen* g, WFunc* f) {
          * resolve_named_type(); the prologue must use the same resolution or
          * a typedef'd f64 arrives in xmm0 but is stored from a GPR slot. */
         WType* peeled = resolve_named_type(g, actual);
-        int is_float = peeled && peeled->tag == 8;
-        if (is_float && float_param_pos < 8) {
-            emit_store_xmm_param(b, (uint8_t)float_param_pos, off);
-            float_param_pos++;
-        } else if (!is_float && int_param_pos < 6) {
-            emit_mem_store(b, int_regs[int_param_pos], off, var_size);
-            int_param_pos++;
+        ParamSlot* slot = &slots[i];
+        slot->p = p;
+        slot->off = off;
+        slot->var_size = var_size;
+        slot->is_float = (uint8_t)(peeled && peeled->tag == 8);
+        slot->on_stack = 0;
+        if (slot->is_float && float_param_pos < 8) {
+            slot->reg_pos = (uint8_t)float_param_pos++;
+        } else if (!slot->is_float && int_param_pos < 6) {
+            slot->reg_pos = (uint8_t)int_param_pos++;
         } else {
-            emit_load_stack_param(b, off, var_size ? var_size : 8, stack_param_pos);
-            stack_param_pos++;
+            slot->reg_pos = (uint8_t)stack_param_pos++;
+            slot->on_stack = 1;
+        }
+    }
+
+    /* A leading `if (cond) return expr;` runs before the frame exists, so a
+     * recursive base case skips the prologue and epilogue entirely. */
+    size_t body_start = try_emit_early_guard(g, f);
+
+    if (f->is_irq) {
+        static const uint8_t push_irq[] = {0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41,
+                                           0x51, 0x41, 0x52, 0x41, 0x53, 0x41, 0x54, 0x41,
+                                           0x55, 0x41, 0x56, 0x41, 0x57};
+        buf_bytes(b, push_irq, sizeof(push_irq));
+    }
+    buf_u8(b, 0x55);
+    buf_u8(b, 0x48); buf_u8(b, 0x89); buf_u8(b, 0xE5);
+    buf_u8(b, 0x53);
+    if (!f->is_irq) {
+        buf_u8(b, 0x41); buf_u8(b, 0x54); /* push r12 */
+    }
+
+    size_t sub_rsp_offset = b->len;
+    buf_u8(b, 0x48); buf_u8(b, 0x81); buf_u8(b, 0xEC);
+    buf_u32(b, 0);
+
+    for (size_t i = 0; i < f->param_count; i++) {
+        ParamSlot* slot = &slots[i];
+        if (slot->is_float && !slot->on_stack) {
+            emit_store_xmm_param(b, slot->reg_pos, slot->off);
+        } else if (!slot->is_float && !slot->on_stack) {
+            emit_mem_store(b, int_regs[slot->reg_pos], slot->off, slot->var_size);
+            if (!bound_param.ptr && param_can_use_r12(g, f, slot->p, i)) {
+                /* Keep the value in r12 as well: reads skip the stack slot,
+                 * and r12 survives the recursive call. The slot is still
+                 * written above so any non-register-aware path stays valid. */
+                emit_mov_reg_to_reg(b, int_regs[slot->reg_pos], 12);
+                RegLocal rl = {0};
+                rl.name = slot->p->name;
+                rl.reg = 12;
+                RegLocalVec_push(&g->reg_locals, rl);
+                bound_param = slot->p->name;
+            }
+        } else {
+            emit_load_stack_param(b, slot->off, slot->var_size ? slot->var_size : 8,
+                                  slot->reg_pos);
         }
     }
 
     int has_explicit_return = 0;
     if (f->has_body) {
-        for (size_t i = 0; i < f->body_count; i++) {
+        for (size_t i = body_start; i < f->body_count; i++) {
             compile_stmt(g, f->body[i]);
         }
         has_explicit_return = has_return_statement(f->body, f->body_count);
@@ -8681,6 +8998,7 @@ static void compile_function(Gen* g, WFunc* f) {
         buf_u8(b, 0x5D);
         emit_function_epilogue(g);
     }
+    g->reg_locals.n = reg_local_base;
 }
 
 static void patch_rel32(Buf* b, size_t pos, uint64_t target, int64_t extra) {
