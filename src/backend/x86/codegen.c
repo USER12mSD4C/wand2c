@@ -1553,6 +1553,32 @@ static WType* type_pointer_to(WType* inner) {
     return t;
 }
 
+static WStr wstr_sub(WStr s, size_t start, size_t len);
+
+/* Recover the pointee type of `(T*)expr`. The parser records T in the cast
+ * operator name because the generic cast node has no type field. */
+static WType* pointer_cast_type(WStr op) {
+    if (!wstr_starts_with(op, "OpCastPtr")) {
+        return NULL;
+    }
+    WStr suffix = wstr_sub(op, 9, op.len - 9);
+    uint8_t tag;
+    if (wstr_eq_c(suffix, "U8")) tag = 0;
+    else if (wstr_eq_c(suffix, "U16")) tag = 1;
+    else if (wstr_eq_c(suffix, "U32")) tag = 2;
+    else if (wstr_eq_c(suffix, "U64")) tag = 3;
+    else if (wstr_eq_c(suffix, "I8")) tag = 4;
+    else if (wstr_eq_c(suffix, "I16")) tag = 5;
+    else if (wstr_eq_c(suffix, "I32")) tag = 6;
+    else if (wstr_eq_c(suffix, "I64")) tag = 7;
+    else if (wstr_eq_c(suffix, "F64")) tag = 8;
+    else return NULL;
+    WType* inner = (WType*)arena_alloc(g_arena, sizeof(WType));
+    memset(inner, 0, sizeof(*inner));
+    inner->tag = tag;
+    return type_pointer_to(inner);
+}
+
 static uint32_t type_size(Gen* g, WType* t) {
     if (!t) {
         return 8;
@@ -1721,6 +1747,16 @@ static WType* resolve_expr_type(Gen* g, WExpr* e) {
             WType* inner = resolve_expr_type(g, e->a);
             return inner ? type_pointer_to(inner) : NULL;
         }
+        case 8: { /* Binary: pointer casts carry their target type in the op */
+            WType* cast = pointer_cast_type(e->str);
+            if (cast) {
+                return cast;
+            }
+            if (wstr_starts_with(e->str, "OpCastPtr")) {
+                return resolve_expr_type(g, e->a);
+            }
+            return NULL;
+        }
         default:
             return NULL;
     }
@@ -1853,7 +1889,7 @@ static int const_is_cast_op(WStr op) {
            wstr_eq_c(op, "OpCastU16") || wstr_eq_c(op, "OpCastU32") ||
            wstr_eq_c(op, "OpCastU64") || wstr_eq_c(op, "OpCastI8") ||
            wstr_eq_c(op, "OpCastI16") || wstr_eq_c(op, "OpCastI32") ||
-           wstr_eq_c(op, "OpCastI64");
+           wstr_eq_c(op, "OpCastI64") || wstr_starts_with(op, "OpCastPtr");
 }
 
 /* Convert the source of a compile-time cast the same way compile_expr does.
@@ -2849,6 +2885,7 @@ static int is_signed_expr(Gen* g, WExpr* e) {
              * choose signed operations for unsigned values. */
             if (wstr_eq_c(e->str, "OpCastF64") ||
                 wstr_eq_c(e->str, "OpCastInt") ||
+                wstr_starts_with(e->str, "OpCastPtr") ||
                 wstr_eq_c(e->str, "OpCastU8") ||
                 wstr_eq_c(e->str, "OpCastU16") ||
                 wstr_eq_c(e->str, "OpCastU32") ||
@@ -3500,7 +3537,8 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                 if (reg != 0) move_rax_to_reg(b, reg);
                 return;
             }
-            if (wstr_eq_c(op, "OpCastInt")) {
+            if (wstr_eq_c(op, "OpCastInt") ||
+                wstr_starts_with(op, "OpCastPtr")) {
                 compile_expr(g, e->a, 0, cast_operand_deref_flag(g, e->a, deref_ptr));
                 if (is_float_expr(g, e->a)) {
                     emit_cvttsd2si_rax(b);
