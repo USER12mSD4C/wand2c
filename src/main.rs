@@ -41,6 +41,7 @@ fn main() {
     let mut output_format: Option<OutputFormat> = None;
     let mut entry_name: Option<String> = None;
     let mut verbose = false;
+    let mut codegen_flags: u32 = 0;
     let mut i = 1;
 
     while i < args.len() {
@@ -119,6 +120,28 @@ fn main() {
             i += 1;
         } else if args[i] == "-p46" || args[i] == "--p46-host" {
             select_format(&mut output_format, OutputFormat::HostedP46);
+            i += 1;
+        } else if args[i] == "-march" {
+            if i + 1 >= args.len() {
+                eprintln!("\x1b[31;1merror\x1b[0m: -march requires an architecture name.");
+                std::process::exit(1);
+            }
+            if let Err(msg) = apply_march(&args[i + 1], &mut codegen_flags) {
+                eprintln!("\x1b[31;1merror\x1b[0m: {}", msg);
+                std::process::exit(1);
+            }
+            i += 2;
+        } else if let Some(arch) = args[i].strip_prefix("-march=") {
+            if let Err(msg) = apply_march(arch, &mut codegen_flags) {
+                eprintln!("\x1b[31;1merror\x1b[0m: {}", msg);
+                std::process::exit(1);
+            }
+            i += 1;
+        } else if args[i] == "-mavx2" {
+            codegen_flags |= codegen::CODEGEN_AVX2;
+            i += 1;
+        } else if args[i] == "-mno-avx2" {
+            codegen_flags &= !codegen::CODEGEN_AVX2;
             i += 1;
         } else if args[i] == "--entry" {
             if i + 1 < args.len() {
@@ -583,7 +606,12 @@ fn main() {
     if verbose {
         println!("  \x1b[34;1mStage 4:\x1b[0m Direct x86_64 Code Generation");
     }
-    let generator = match codegen::compile_program(&program, output_format, entry_name.as_deref())
+    let generator = match codegen::compile_program(
+        &program,
+        output_format,
+        entry_name.as_deref(),
+        codegen_flags,
+    )
     {
         Ok(result) => result,
         Err(e) => {
@@ -969,6 +997,9 @@ fn print_usage() {
     println!("  -fk                  Same as --format=kernel");
     println!("  -fw                  Same as --format=wexp");
     println!("  -p46, --p46-host     Opt-in hosted P46 object with a C ABI main shim");
+    println!("  -march=<name>        ISA target: x86-64, x86-64-v2, x86-64-v3");
+    println!("  -mavx2               Enable opt-in AVX2 codegen (implies x86-64-v3)");
+    println!("  -mno-avx2            Disable AVX2 codegen (baseline x86-64)");
     println!("  --entry <function>   Set entry function for raw or kernel format");
     println!();
     println!("Formats:");
@@ -989,6 +1020,29 @@ fn parse_format_name(name: &str) -> Option<OutputFormat> {
         "wexp" => Some(OutputFormat::Wexp),
         "hosted-p46" => Some(OutputFormat::HostedP46),
         _ => None,
+    }
+}
+
+/* ISA selection is explicit. The default remains baseline x86-64, and
+ * -march=native is rejected so compiler output stays reproducible across
+ * machines and tool invocations. */
+fn apply_march(name: &str, flags: &mut u32) -> Result<(), String> {
+    match name {
+        "x86-64" | "x86_64" | "baseline" => {
+            *flags &= !codegen::CODEGEN_AVX2;
+            Ok(())
+        }
+        "x86-64-v2" => {
+            *flags &= !codegen::CODEGEN_AVX2;
+            Ok(())
+        }
+        "x86-64-v3" => {
+            *flags |= codegen::CODEGEN_AVX2;
+            Ok(())
+        }
+        "native" => Err("-march=native is not supported; pass an explicit x86-64-vN target".into()),
+        "x86-64-v4" => Err("x86-64-v4 codegen is not implemented; use x86-64-v3".into()),
+        other => Err(format!("unknown architecture '{}'; expected x86-64, x86-64-v2, or x86-64-v3", other)),
     }
 }
 
