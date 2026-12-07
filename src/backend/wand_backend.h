@@ -13,6 +13,9 @@ typedef enum {
     WAND_OUTPUT_HOSTED_P46 = 5
 } WandOutputFormat;
 
+/* Opt-in ISA features. The default build emits baseline x86-64 only. */
+#define WAND_CODEGEN_AVX2 0x00000001u
+
 typedef struct {
     uint8_t* data;
     size_t size;

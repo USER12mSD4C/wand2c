@@ -1021,6 +1021,8 @@ struct Gen {
     Map string_constants;
     WStrVec float_keys;
     Map float_constants;
+    WStrVec simd_f64x4_keys;
+    Map simd_f64x4_constants;
 
     Map constants;
     Map enums;
@@ -1047,6 +1049,7 @@ struct Gen {
     WStr suppress_deref_var; /* *i local whose pointer slot is being updated */
 
     WandOutputFormat format;
+    uint32_t codegen_flags;
     WStr entry_name;
 };
 
@@ -1058,6 +1061,7 @@ static int is_signed_expr(Gen* g, WExpr* e);
 static int expr_has_call_deep(WExpr* e);
 static void compile_stmt(Gen* g, WStmt* s);
 static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr);
+static int try_emit_avx2_f64_update(Gen* g, WStmt* s);
 static int index_sib_ready(Gen* g, WExpr* e, uint8_t* base, uint8_t* index,
                            int* scale_bits);
 static void compile_address(Gen* g, WExpr* e, uint8_t reg);
@@ -2275,6 +2279,30 @@ static void emit_float_op_xmm0_mem(Gen* g, WStr op, WStr lit) {
     p.is_global = 0;
     AddrPatchVec_push(&g->address_patches, p);
     g->patch_generation++;
+}
+
+/* Record an abs32 RIP-relative operand whose key is resolved after codegen. */
+static void emit_rip_disp32(Gen* g, WStr key) {
+    Buf* b = &g->code;
+    size_t pos = b->len;
+    buf_u32(b, 0);
+    AddrPatch p;
+    p.pos = pos;
+    p.key = key;
+    p.is_rip = 1;
+    p.patch_end = 0;
+    p.is_global = 0;
+    AddrPatchVec_push(&g->address_patches, p);
+    g->patch_generation++;
+}
+
+/* A packed f64 constant used only by an emitted SIMD loop. Keeping these
+ * keys separate means baseline builds do not grow the constant pool. */
+static void register_simd_f64x4_constant(Gen* g, WStr lit) {
+    if (!map_has(&g->simd_f64x4_constants, lit.ptr, lit.len)) {
+        map_put_str(&g->simd_f64x4_constants, lit, 0);
+        WStrVec_push(&g->simd_f64x4_keys, lit);
+    }
 }
 
 /* xmm0 = float literal, loaded directly from the constant pool. */
@@ -4966,6 +4994,211 @@ static int reg_in_use(Gen* g, uint8_t reg) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Opt-in AVX2 elementwise f64 update                                  */
+/* ------------------------------------------------------------------ */
+
+/* Recognise:
+ *   for (u64 i = 0; i < N; i++)
+ *       a[i] = a[i] + b[i] * FLOAT_LIT;   // or a[i] + b[i]
+ * The emitted loop uses four lanes and runs the same mul then add per lane,
+ * so the IEEE-754 result is bit-identical to the scalar sequence. */
+static int simd_var_is(WExpr* e, WStr name) {
+    return e && e->tag == 3 && wstr_eq(e->str, name);
+}
+
+static int simd_index_is(WExpr* e, WStr base, WStr iv) {
+    return e && e->tag == 10 && simd_var_is(e->a, base) &&
+           simd_var_is(e->b, iv);
+}
+
+static int simd_f64_ptr_local(Gen* g, WStr name) {
+    uint64_t type_ptr = 0;
+    if (!map_get_str(&g->local_types, name, &type_ptr)) return 0;
+    WType* t = AS_PTR(WType, type_ptr);
+    if (!t || t->tag != 10 || !t->inner || t->inner->tag != 8) return 0;
+    uint64_t access = 3;
+    map_get_str(&g->local_access, name, &access);
+    return access <= 3;
+}
+
+static int simd_scalar_local(Gen* g, WStr name) {
+    uint64_t type_ptr = 0;
+    if (!map_get_str(&g->local_types, name, &type_ptr)) return 0;
+    WType* t = AS_PTR(WType, type_ptr);
+    if (!t || t->tag == 8 || t->tag == 10 || t->tag == 12) return 0;
+    return type_size(g, t) == 8;
+}
+
+static int simd_match_header(Gen* g, WStmt* s, WStr* iv, uint64_t* n,
+                             uint64_t* iv_off) {
+    WExpr* init = NULL;
+    WStr var = {0};
+    if (s->s1 && s->s1->tag == 0) {
+        var = s->s1->name;
+        init = s->s1->e1;
+    } else if (s->s1 && s->s1->tag == 1 && s->s1->expr_count == 1 &&
+               s->s1->exprs[0] && s->s1->exprs[0]->tag == 3) {
+        var = s->s1->exprs[0]->str;
+        init = s->s1->e1;
+    }
+    if (!var.ptr || !init || init->tag != 0 || init->num != 0) return 0;
+    if (!simd_scalar_local(g, var)) return 0;
+    if (!map_get_str(&g->locals, var, iv_off)) return 0;
+
+    WExpr* cond = s->e1;
+    if (!cond || cond->tag != 8 || !wstr_eq_c(cond->str, "OpLt") ||
+        !simd_var_is(cond->a, var) || !cond->b || cond->b->tag != 0 ||
+        cond->b->num == 0) {
+        return 0;
+    }
+
+    WStmt* post = s->s2;
+    if (!post || post->tag != 1 || post->expr_count != 1 ||
+        !simd_var_is(post->exprs[0], var) || !post->e1 ||
+        post->e1->tag != 8 || !wstr_eq_c(post->e1->str, "OpAdd") ||
+        !simd_var_is(post->e1->a, var) || !post->e1->b ||
+        post->e1->b->tag != 0 || post->e1->b->num != 1) {
+        return 0;
+    }
+
+    *iv = var;
+    *n = cond->b->num;
+    return 1;
+}
+
+static int simd_match_update(Gen* g, WStmt* s, WStr iv, WStr* dst, WStr* src,
+                             WStr* lit, int* has_mul) {
+    if (!s || s->tag != 1 || s->expr_count != 1 || !s->exprs[0] ||
+        s->exprs[0]->tag != 10 || !simd_var_is(s->exprs[0]->b, iv)) {
+        return 0;
+    }
+    WStr d = s->exprs[0]->a->str;
+    WExpr* value = s->e1;
+    if (!value || value->tag != 8 || !wstr_eq_c(value->str, "OpAdd") ||
+        !simd_index_is(value->a, d, iv)) {
+        return 0;
+    }
+
+    WExpr* rhs = value->b;
+    if (simd_index_is(rhs, d, iv)) {
+        /* a[i] = a[i] + a[i] is still safe, but there is no second stream. */
+        *src = s->exprs[0]->a->str;
+        *has_mul = 0;
+        lit->ptr = NULL;
+        lit->len = 0;
+    } else if (rhs && rhs->tag == 10 && simd_var_is(rhs->b, iv)) {
+        *src = rhs->a->str;
+        *has_mul = 0;
+        lit->ptr = NULL;
+        lit->len = 0;
+    } else if (rhs && rhs->tag == 8 && wstr_eq_c(rhs->str, "OpMul") &&
+               rhs->a && rhs->a->tag == 10 && simd_var_is(rhs->a->b, iv) &&
+               rhs->b && rhs->b->tag == 11) {
+        *src = rhs->a->a->str;
+        *lit = rhs->b->str;
+        *has_mul = 1;
+    } else {
+        return 0;
+    }
+
+    if (!simd_f64_ptr_local(g, d) || !simd_f64_ptr_local(g, *src)) return 0;
+    *dst = d;
+    return 1;
+}
+
+static size_t simd_jcc_patch(Buf* b, uint8_t cc) {
+    buf_u8(b, 0x0F);
+    buf_u8(b, (uint8_t)(0x80 | cc)); /* cc=3: jae */
+    size_t pos = b->len;
+    buf_u32(b, 0);
+    return pos;
+}
+
+static int try_emit_avx2_f64_update(Gen* g, WStmt* s) {
+    if (!(g->codegen_flags & WAND_CODEGEN_AVX2) || !s || s->tag != 4 ||
+        g->r10_busy || reg_in_use(g, 10)) {
+        return 0;
+    }
+    WStr iv = {0}, dst = {0}, src = {0}, lit = {0};
+    uint64_t n = 0, iv_off = 0, dst_off = 0, src_off = 0;
+    int has_mul = 0;
+    if (!simd_match_header(g, s, &iv, &n, &iv_off) || n > UINT64_MAX / 8u ||
+        s->stmt1_count != 1 ||
+        !simd_match_update(g, s->stmts1[0], iv, &dst, &src, &lit, &has_mul) ||
+        !map_get_str(&g->locals, dst, &dst_off) ||
+        !map_get_str(&g->locals, src, &src_off)) {
+        return 0;
+    }
+
+    Buf* b = &g->code;
+    if (has_mul) register_simd_f64x4_constant(g, lit);
+
+    /* rax = dst base, rbx = src base, rcx = byte offset, r10 = scalar end. */
+    emit_mem_load(b, 0, (uint32_t)dst_off, 8, 0);
+    emit_mem_load(b, 3, (uint32_t)src_off, 8, 0); /* rbx = src base */
+    buf_u8(b, 0x31); buf_u8(b, 0xC9); /* xor ecx,ecx */
+    emit_mov_imm64(b, 2, n);
+    buf_bytes(b, (const uint8_t[]){0x48,0x83,0xE2,0xFC}, 4); /* rdx = n & ~3 */
+    emit_mov_imm64(b, 10, n);
+    buf_bytes(b, (const uint8_t[]){0x48,0x3B,0xCA}, 3); /* cmp rcx,rdx */
+    size_t vector_skip = simd_jcc_patch(b, 3);
+    size_t vector_start = b->len;
+
+    /* vmovupd ymm0,[rax+rcx*8] ; vmovupd ymm1,[rbx+rcx*8] */
+    buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x10,0x04,0xC8}, 6);
+    buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x10,0x0C,0xCB}, 6);
+    if (has_mul) {
+        /* vmulpd ymm2,ymm1,[rip+float4:lit] ; vaddpd ymm0,ymm0,ymm2 */
+        buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x75,0x59,0x15}, 5);
+        emit_rip_disp32(g, wstr_prefix("float4:", lit));
+        buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x58,0xC2}, 5);
+    } else {
+        /* vaddpd ymm0,ymm0,ymm1 */
+        buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x58,0xC1}, 5);
+    }
+    /* vmovupd [rax+rcx*8],ymm0 ; rcx += 4 elements ; cmp rcx,rdx ; jb vector_start */
+    buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x11,0x04,0xC8}, 6);
+    buf_bytes(b, (const uint8_t[]){0x48,0x83,0xC1,0x04}, 4);
+    buf_bytes(b, (const uint8_t[]){0x48,0x3B,0xCA}, 3);
+    size_t vector_back = simd_jcc_patch(b, 2);
+
+    size_t vector_done = b->len;
+    patch_address(g, vector_skip, (int32_t)(vector_done - (vector_skip + 4)));
+    patch_address(g, vector_back, (int32_t)(vector_start - (vector_back + 4)));
+
+    size_t tail_start = b->len;
+    buf_bytes(b, (const uint8_t[]){0x49,0x3B,0xCA}, 3); /* cmp rcx,r10 */
+    size_t tail_done = simd_jcc_patch(b, 3);
+    /* movsd xmm0,[rax+rcx*8] ; movsd xmm1,[rbx+rcx*8] */
+    buf_bytes(b, (const uint8_t[]){0xF2,0x48,0x0F,0x10,0x04,0xC8}, 6);
+    buf_bytes(b, (const uint8_t[]){0xF2,0x48,0x0F,0x10,0x0C,0xCB}, 6);
+    if (has_mul) {
+        /* xmm2 = xmm1 ; xmm2 *= float:lit ; xmm0 += xmm2 */
+        buf_bytes(b, (const uint8_t[]){0x66,0x0F,0x28,0xD1}, 4);
+        buf_bytes(b, (const uint8_t[]){0xF2,0x0F,0x59,0x15}, 4);
+        emit_rip_disp32(g, wstr_prefix("float:", lit));
+        buf_bytes(b, (const uint8_t[]){0xF2,0x0F,0x58,0xC2}, 4);
+    } else {
+        /* xmm0 += xmm1 */
+        buf_bytes(b, (const uint8_t[]){0xF2,0x0F,0x58,0xC1}, 4);
+    }
+    buf_bytes(b, (const uint8_t[]){0xF2,0x48,0x0F,0x11,0x04,0xC8}, 6);
+    buf_bytes(b, (const uint8_t[]){0x48,0x83,0xC1,0x01}, 4); /* rcx += 1 element */
+    buf_u8(b, 0xE9);
+    size_t tail_jmp = b->len;
+    buf_u32(b, 0);
+    patch_address(g, tail_jmp, (int32_t)(tail_start - (tail_jmp + 4)));
+    size_t tail_end = b->len;
+    patch_address(g, tail_done, (int32_t)(tail_end - (tail_done + 4)));
+
+    /* Leave the induction variable at the scalar loop bound. */
+    emit_mov_imm64(b, 0, n);
+    emit_mov_reg_to_local(b, 0, (uint32_t)iv_off);
+    g->last_rax_store_len = 0;
+    return 1;
+}
+
 static int expr_unsafe_for_gpr(WExpr* e) {
     if (!e) return 0;
     if (e->tag == 4 || e->tag == 5 || e->tag == 9) return 1;
@@ -6770,6 +7003,7 @@ static void compile_stmt(Gen* g, WStmt* s) {
             /* Declare the induction variable first so try_bind_for_reg can
              * find it in g->locals. */
             if (s->s1) compile_stmt(g, s->s1);
+            if (try_emit_avx2_f64_update(g, s)) break;
             uint8_t loop_reg = 0;
             WStr loop_name = {0};
             WExpr* loop_init_expr = NULL;
@@ -8016,6 +8250,7 @@ static void setup_program(Gen* g, Buf* global) {
     map_init(&g->typedefs, (uint32_t)(g->prog.typedef_count * 2 + 8));
     map_init(&g->string_constants, 32);
     map_init(&g->float_constants, 16);
+    map_init(&g->simd_f64x4_constants, 16);
     map_init(&g->constants, (uint32_t)(g->prog.const_count * 2 + 8));
     map_init(&g->enums, (uint32_t)(g->prog.enum_count * 2 + 8));
     map_init(&g->function_signatures, (uint32_t)(g->prog.func_count * 2 + 8));
@@ -8148,7 +8383,8 @@ static void setup_program(Gen* g, Buf* global) {
     for (size_t i = 0; i < g->global_ptr_fixups.n; i++) {
         GlobalPtrFixup* fixup = &g->global_ptr_fixups.v[i];
         uint64_t off = 0;
-        if (!map_get_str(&g->global_offsets, fixup->key, &off)) {
+        if (!wstr_starts_with(fixup->key, "fn:") &&
+            !map_get_str(&g->global_offsets, fixup->key, &off)) {
             continue;
         }
         AddrPatch p;
@@ -8177,6 +8413,24 @@ static void setup_program(Gen* g, Buf* global) {
         memcpy(&bits, &value, sizeof(bits));
         buf_u64(global, bits);
         WStr full = wstr_prefix("float:", key);
+        add_global_offset(g, full, off);
+    }
+}
+
+/* Packed f64 constants are registered while function bodies are compiled, so
+ * they are appended after codegen but before the final image is laid out. */
+static void emit_simd_f64x4_constants(Gen* g, Buf* global) {
+    for (size_t i = 0; i < g->simd_f64x4_keys.n; i++) {
+        WStr key = g->simd_f64x4_keys.v[i];
+        uint32_t off = (uint32_t)global->len;
+        char* nul = (char*)arena_alloc(g_arena, key.len + 1);
+        memcpy(nul, key.ptr, key.len);
+        nul[key.len] = '\0';
+        double value = strtod(nul, NULL);
+        uint64_t bits;
+        memcpy(&bits, &value, sizeof(bits));
+        for (int lane = 0; lane < 4; lane++) buf_u64(global, bits);
+        WStr full = wstr_prefix("float4:", key);
         add_global_offset(g, full, off);
     }
 }
@@ -8457,7 +8711,8 @@ WandCompileResult wand_x86_compile_program(
     size_t program_len,
     WandOutputFormat format,
     const uint8_t* entry_name,
-    size_t entry_len
+    size_t entry_len,
+    uint32_t codegen_flags
 ) {
     Arena arena;
     memset(&arena, 0, sizeof(arena));
@@ -8479,6 +8734,7 @@ WandCompileResult wand_x86_compile_program(
     map_init(&g->local_is_param, 32);
     map_init(&g->escaped_locals, 32);
     g->format = format;
+    g->codegen_flags = codegen_flags;
     g->entry_name = wstr_make(entry_name ? (const void*)entry_name : (const void*)"", entry_name ? entry_len : 0);
 
     Reader reader;
@@ -8503,6 +8759,7 @@ WandCompileResult wand_x86_compile_program(
         map_put_str(&g->function_offsets, f->name, g->code.len);
         compile_function(g, f);
     }
+    emit_simd_f64x4_constants(g, &global);
 
     if (format == WAND_OUTPUT_PROGRAM || format == WAND_OUTPUT_RAW ||
         format == WAND_OUTPUT_KERNEL) {

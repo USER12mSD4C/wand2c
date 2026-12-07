@@ -19,6 +19,8 @@ const WIRE_VERSION: u16 = 1;
 const MAX_SERIALIZE_DEPTH: usize = 128;
 const MAX_JMPTO_DEPTH: usize = 8;
 
+pub const CODEGEN_AVX2: u32 = 0x00000001;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum OutputFormat {
@@ -69,6 +71,7 @@ extern "C" {
         format: u32,
         entry_name: *const c_uchar,
         entry_len: usize,
+        codegen_flags: u32,
     ) -> CCompileResult;
     fn wand_compile_result_free(result: *mut CCompileResult);
 }
@@ -86,6 +89,7 @@ pub fn compile_program(
     program: &Program,
     format: OutputFormat,
     entry_name: Option<&str>,
+    codegen_flags: u32,
 ) -> Result<CodegenOutput, String> {
     let mut wire = Wire::new();
     wire.write_program(program);
@@ -101,6 +105,7 @@ pub fn compile_program(
             format as u32,
             entry_bytes.as_ptr(),
             entry_bytes.len(),
+            codegen_flags,
         )
     };
 

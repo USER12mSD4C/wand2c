@@ -13,7 +13,8 @@ WandCompileResult wand_x86_compile_program(
     size_t program_len,
     WandOutputFormat format,
     const uint8_t* entry_name,
-    size_t entry_len
+    size_t entry_len,
+    uint32_t codegen_flags
 );
 
 #endif
