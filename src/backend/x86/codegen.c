@@ -23,7 +23,7 @@
 #include <string.h>
 
 #define WIRE_MAGIC 0x57414E44u
-#define WIRE_VERSION 2u
+#define WIRE_VERSION 3u
 #define MAX_READ_DEPTH 256u
 #define MAX_CONST_DEPTH 64u
 #define PAGE_SIZE 0x1000u
@@ -447,6 +447,7 @@ typedef struct {
     size_t field_count;
     uint8_t is_union;
     uint8_t is_packed;
+    uint8_t is_extern;
     uint32_t align;
 } WStruct;
 
@@ -500,6 +501,8 @@ typedef struct {
     size_t const_count;
     WSection* sections;
     size_t section_count;
+    WVar* extern_vars;
+    size_t extern_var_count;
     WFunc* funcs;
     size_t func_count;
 } WProgram;
@@ -849,6 +852,7 @@ static WProgram rd_program(Reader* r) {
         }
         s->is_union = rd_u8(r);
         s->is_packed = rd_u8(r);
+        s->is_extern = rd_u8(r);
         s->align = rd_u32(r);
     }
 
@@ -891,6 +895,13 @@ static WProgram rd_program(Reader* r) {
         sect->align = rd_u32(r);
         sect->is_ro = rd_u8(r);
         sect->is_noinit = rd_u8(r);
+    }
+
+    n = rd_u32(r);
+    p.extern_var_count = n;
+    p.extern_vars = (WVar*)arena_alloc(g_arena, (size_t)(n ? n : 1) * sizeof(WVar));
+    for (uint32_t i = 0; i < n; i++) {
+        p.extern_vars[i] = rd_var(r);
     }
 
     n = rd_u32(r);
@@ -1021,6 +1032,7 @@ struct Gen {
 
     WStrVec string_keys;
     Map string_constants;
+    Map extern_vars; /* name -> WType* for C globals */
     WStrVec float_keys;
     Map float_constants;
     WStrVec simd_f64x4_keys;
@@ -2298,6 +2310,37 @@ static void emit_rip_disp32(Gen* g, WStr key) {
     g->patch_generation++;
 }
 
+/* Load a value from an external C symbol through RIP-relative addressing. */
+static void emit_rip_load(Gen* g, uint8_t reg, WStr key, uint32_t size,
+                          int is_signed) {
+    Buf* b = &g->code;
+    uint8_t rex = (uint8_t)(0x40 | (reg >= 8 ? 4 : 0));
+    uint8_t modrm = (uint8_t)(0x05 | ((reg & 7) << 3));
+    switch (size) {
+        case 1:
+            buf_u8(b, rex); buf_u8(b, 0x0F);
+            buf_u8(b, is_signed ? 0xBE : 0xB6); buf_u8(b, modrm);
+            break;
+        case 2:
+            buf_u8(b, rex); buf_u8(b, 0x0F);
+            buf_u8(b, is_signed ? 0xBF : 0xB7); buf_u8(b, modrm);
+            break;
+        case 4:
+            if (is_signed) {
+                buf_u8(b, (uint8_t)(rex | 0x08)); buf_u8(b, 0x63);
+            } else {
+                buf_u8(b, rex); buf_u8(b, 0x8B);
+            }
+            buf_u8(b, modrm);
+            break;
+        default:
+            buf_u8(b, (uint8_t)(rex | 0x08)); buf_u8(b, 0x8B);
+            buf_u8(b, modrm);
+            break;
+    }
+    emit_rip_disp32(g, key);
+}
+
 /* A packed f64 constant used only by an emitted SIMD loop. Keeping these
  * keys separate means baseline builds do not grow the constant pool. */
 static void register_simd_f64x4_constant(Gen* g, WStr lit) {
@@ -3246,6 +3289,7 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                     buf_u64(b, value);
                 } else {
                     WStr key = find_global_key(g, e->str);
+                    uint64_t extern_type = 0;
                     if (key.ptr) {
                         size_t colon = 0;
                         while (colon < key.len && key.ptr[colon] != ':') colon++;
@@ -3254,6 +3298,14 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                         section.str = wstr_sub(key, 0, colon);
                         section.str2 = wstr_sub(key, colon + 1, key.len - colon - 1);
                         compile_expr(g, &section, reg, deref_ptr);
+                    } else if (map_get_str(&g->extern_vars, e->str, &extern_type)) {
+                        WType* et = AS_PTR(WType, extern_type);
+                        uint32_t width = et ? type_size(g, et) : 8;
+                        if (!width) width = 8;
+                        int is_signed = et && et->tag >= 4 && et->tag <= 6;
+                        emit_rip_load(g, reg,
+                                      wstr_prefix("extern:", e->str),
+                                      width, is_signed);
                     } else if (map_get_str(&g->function_offsets, e->str, &off)) {
                         if (g->format == WAND_OUTPUT_OBJECT ||
                             g->format == WAND_OUTPUT_HOSTED_P46 ||
@@ -3296,6 +3348,9 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                         section.str = wstr_sub(key, 0, colon);
                         section.str2 = wstr_sub(key, colon + 1, key.len - colon - 1);
                         compile_address(g, &section, reg);
+                    } else if (map_has(&g->extern_vars, e->str.ptr, e->str.len)) {
+                        emit_rip_relative_lea(g, reg,
+                                              wstr_prefix("extern:", e->str));
                     } else if (map_get_str(&g->function_offsets, e->str, &off)) {
                         if (g->format == WAND_OUTPUT_OBJECT ||
                             g->format == WAND_OUTPUT_HOSTED_P46 ||
@@ -5821,6 +5876,12 @@ static void compile_address(Gen* g, WExpr* e, uint8_t reg) {
                     emit_mem_op(b, 0x8D, internal_reg, (uint32_t)off);
                 }
             } else {
+                uint64_t extern_type = 0;
+                if (map_get_str(&g->extern_vars, e->str, &extern_type)) {
+                    emit_rip_relative_lea(g, internal_reg,
+                                          wstr_prefix("extern:", e->str));
+                    break;
+                }
                 WStr key = find_global_key(g, e->str);
                 if (key.ptr) {
                     size_t colon = 0;
@@ -6244,6 +6305,21 @@ static void store_assignment_target_from_rax(Gen* g, WExpr* target) {
                     }
                 }
             } else {
+                uint64_t extern_type = 0;
+                if (map_get_str(&g->extern_vars, target->str, &extern_type)) {
+                    WType* et = AS_PTR(WType, extern_type);
+                    uint32_t size = et ? type_size(g, et) : 8;
+                    if (!size) size = 8;
+                    emit_rip_relative_lea(g, 3,
+                                          wstr_prefix("extern:", target->str));
+                    switch (size) {
+                        case 1: buf_u8(b, 0x88); buf_u8(b, 0x03); break;
+                        case 2: buf_u8(b, 0x66); buf_u8(b, 0x89); buf_u8(b, 0x03); break;
+                        case 4: buf_u8(b, 0x89); buf_u8(b, 0x03); break;
+                        default: buf_u8(b, 0x48); buf_u8(b, 0x89); buf_u8(b, 0x03); break;
+                    }
+                    break;
+                }
                 WStr key = find_global_key(g, target->str);
                 if (key.ptr) {
                     size_t colon = 0;
@@ -8289,6 +8365,7 @@ static void setup_program(Gen* g, Buf* global) {
     map_init(&g->struct_volatile, (uint32_t)(g->prog.struct_count * 2 + 8));
     map_init(&g->typedefs, (uint32_t)(g->prog.typedef_count * 2 + 8));
     map_init(&g->string_constants, 32);
+    map_init(&g->extern_vars, 16);
     map_init(&g->float_constants, 16);
     map_init(&g->simd_f64x4_constants, 16);
     map_init(&g->constants, (uint32_t)(g->prog.const_count * 2 + 8));
@@ -8305,6 +8382,10 @@ static void setup_program(Gen* g, Buf* global) {
         WFunc* f = &g->prog.funcs[i];
         map_put_str(&g->function_signatures, f->name, i + 1);
         map_put_str(&g->function_return_types, f->name, PTR(f));
+    }
+    for (size_t i = 0; i < g->prog.extern_var_count; i++) {
+        WVar* var = &g->prog.extern_vars[i];
+        map_put_str(&g->extern_vars, var->name, PTR(var->type));
     }
 
     for (size_t i = 0; i < g->prog.struct_count; i++) {
@@ -8696,10 +8777,14 @@ static void finalize_output(Gen* g, Buf* global, WandOutputFormat format,
             g->address_patches.v[i].pos = p.pos;
         }
         if (format == WAND_OUTPUT_WEXP && p.is_rip &&
-            wstr_starts_with(p.key, "fn:")) {
-            /* WEXP keeps function addresses as relocations. The loader fills
-             * the disp32 after it chooses the module base. */
+            (wstr_starts_with(p.key, "fn:") ||
+             wstr_starts_with(p.key, "extern:"))) {
+            /* WEXP keeps external symbol addresses as relocations. The loader
+             * fills the disp32 after it chooses the module base. */
             continue;
+        }
+        if (wstr_starts_with(p.key, "extern:")) {
+            cue_error(6);
         }
         uint64_t target = 0;
         if (wstr_starts_with(p.key, "fn:")) {
@@ -9356,6 +9441,9 @@ static void build_relocatable_elf(Gen* g, Buf* global_data) {
         if (wstr_starts_with(ap->key, "fn:")) {
             elf_note_undefined(g, wstr_sub(ap->key, 3, ap->key.len - 3),
                                &undefined, &undefined_n, &undefined_cap);
+        } else if (wstr_starts_with(ap->key, "extern:")) {
+            elf_note_undefined(g, wstr_sub(ap->key, 7, ap->key.len - 7),
+                               &undefined, &undefined_n, &undefined_cap);
         }
     }
     for (size_t i = 0; i < undefined_n; i++) {
@@ -9388,6 +9476,16 @@ static void build_relocatable_elf(Gen* g, Buf* global_data) {
             elf_push_u64(&rela, (uint64_t)ap->pos);
             elf_push_u64(&rela, ((uint64_t)(uint32_t)sym << 32) | 4u);
             elf_push_i64(&rela, -4);
+            continue;
+        }
+        if (wstr_starts_with(ap->key, "extern:")) {
+            WStr var_name = wstr_sub(ap->key, 7, ap->key.len - 7);
+            uint64_t sym = 0;
+            map_get_str(&func_sym, var_name, &sym);
+            elf_push_u64(&rela, (uint64_t)ap->pos);
+            elf_push_u64(&rela, ((uint64_t)(uint32_t)sym << 32) |
+                                   (ap->is_rip ? 4u : 1u));
+            elf_push_i64(&rela, ap->is_rip ? -4 : 0);
             continue;
         }
         uint64_t sym = 0;

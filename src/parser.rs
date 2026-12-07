@@ -320,6 +320,7 @@ impl Parser {
             enums: Vec::new(),
             constants: Vec::new(),
             sections: Vec::new(),
+            extern_vars: Vec::new(),
             functions: Vec::new(),
         };
 
@@ -460,6 +461,7 @@ impl Parser {
                         fields,
                         is_union: true,
                         is_packed: false,
+                        is_extern: false,
                         alignment: 0,
                     });
                 }
@@ -621,12 +623,43 @@ impl Parser {
                 }
                 Token::Extern => {
                     self.step();
-                    if self.current_token != Token::Fn {
-                        return Err(self.err("Expected 'fn' after 'extern'"));
+                    if self.current_token == Token::Fn {
+                        let mut func_decl = self.parse_function_signature()?;
+                        func_decl.is_extern = true;
+                        program.functions.push(func_decl);
+                    } else if self.current_token == Token::Struct {
+                        self.step();
+                        let name = match &self.current_token {
+                            Token::Ident(n) => n.clone(),
+                            _ => return Err(self.err("Expected struct name")),
+                        };
+                        self.step();
+                        if self.current_token != Token::Semicolon {
+                            return Err(self.err(
+                                "extern struct is opaque; declare fields in a Wand struct if needed",
+                            ));
+                        }
+                        self.step();
+                        program.structs.push(StructDecl {
+                            name,
+                            version: 1,
+                            fields: Vec::new(),
+                            is_union: false,
+                            is_packed: false,
+                            is_extern: true,
+                            alignment: 0,
+                        });
+                    } else {
+                        let var_type = self.parse_data_type()?;
+                        let var_decl = self.parse_var_decl_tail(var_type)?;
+                        if var_decl.initial_value.is_some() {
+                            return Err(self.err("extern variable cannot have an initializer"));
+                        }
+                        program.extern_vars.push(var_decl);
+                        if self.current_token == Token::Semicolon {
+                            self.step();
+                        }
                     }
-                    let mut func_decl = self.parse_function_signature()?;
-                    func_decl.is_extern = true;
-                    program.functions.push(func_decl);
                 }
                 Token::Export => {
                     self.step();
@@ -1392,6 +1425,7 @@ impl Parser {
             fields,
             is_union: false,
             is_packed,
+            is_extern: false,
             alignment: 0,
         })
     }

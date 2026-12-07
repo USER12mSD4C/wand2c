@@ -245,6 +245,7 @@ fn main() {
         enums: Vec::new(),
         constants: Vec::new(),
         sections: Vec::new(),
+        extern_vars: Vec::new(),
         functions: Vec::new(),
     };
 
@@ -296,6 +297,7 @@ fn main() {
                 program.enums.extend(parsed.enums);
                 program.constants.extend(parsed.constants);
                 program.sections.extend(parsed.sections);
+                program.extern_vars.extend(parsed.extern_vars);
                 program.functions.extend(parsed.functions);
 
                 file_sources.insert(filename.clone(), source_code);
@@ -340,6 +342,7 @@ fn main() {
                     program.structs.extend(wh_program.structs);
                     program.functions.extend(wh_program.functions);
                     program.sections.extend(wh_program.sections);
+                    program.extern_vars.extend(wh_program.extern_vars);
                     program.constants.extend(wh_program.constants);
                     program.enums.extend(wh_program.enums);
                     for sub_imp in wh_program.imports {
@@ -395,6 +398,7 @@ fn main() {
                     }
                     program.structs.extend(w_program.structs);
                     program.sections.extend(w_program.sections);
+                    program.extern_vars.extend(w_program.extern_vars);
                     program.typedefs.extend(w_program.typedefs);
                     program.constants.extend(w_program.constants);
                     program.enums.extend(w_program.enums);
@@ -548,6 +552,9 @@ fn main() {
     }
 
     for s in &program.structs {
+        if s.is_extern {
+            continue;
+        }
         if let Err(e) = checker.calculate_struct_layout(&s.name) {
             eprintln!("    [checker error] {}", e);
             std::process::exit(1);
