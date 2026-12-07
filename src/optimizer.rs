@@ -387,6 +387,14 @@ impl Optimizer {
             .iter()
             .map(|(name, ty)| (name.clone(), ty.clone()))
             .collect();
+        /* Bare names of global section variables are externally visible:
+         * a later call can read them, so their stores must never be treated
+         * as dead just because this function does not read them again. */
+        let global_names: HashSet<String> = program
+            .sections
+            .iter()
+            .flat_map(|s| s.variables.iter().map(|v| v.name.clone()))
+            .collect();
         let mut total_optimized = 0;
         for func in &mut program.functions {
             let env = OptimizeEnv::from_function(&*func, &structs, &typedefs);
@@ -396,6 +404,7 @@ impl Optimizer {
                     let mut count = 0;
                     let mut escaped = HashSet::new();
                     collect_escaped(body, &mut escaped);
+                    escaped.extend(global_names.iter().cloned());
                     collect_call_array_escaped(body, &env.array_roots, &mut escaped);
 
                     let mut reads = HashMap::new();
@@ -2464,6 +2473,41 @@ mod tests {
             Stmt::Return(values) => assert_eq!(values[0].1, var("x")),
             _ => panic!("expected return statement"),
         }
+    }
+
+    #[test]
+    fn global_stores_survive_across_calls() {
+        let body = vec![
+            Stmt::Assignment {
+                targets: vec![var("g")],
+                value: num(1),
+            },
+            Stmt::Return(vec![(
+                DataType::U64,
+                Expr::Call {
+                    name: "check".to_string(),
+                    args: Vec::new(),
+                },
+            )]),
+        ];
+        let mut program = empty_program_with(test_func(body));
+        program.sections.push(SectionDecl {
+            name: "__wand_global".to_string(),
+            link_name: None,
+            variables: vec![VarDecl {
+                name: "g".to_string(),
+                data_type: DataType::U32,
+                modifier: PtrAccess::Normal,
+                initial_value: Some(Box::new(num(0))),
+                alignment: 0,
+            }],
+            alignment: 0,
+            is_ro: false,
+            is_noinit: false,
+        });
+        Optimizer::optimize_program(&mut program);
+        let body = program.functions[0].body.as_ref().unwrap();
+        assert!(matches!(body[0], Stmt::Assignment { .. }));
     }
 
     #[test]
