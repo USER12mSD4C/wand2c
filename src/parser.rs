@@ -1799,7 +1799,7 @@ impl Parser {
                     self.step();
                     let inner_expr = self.parse_primary_expr()?;
 
-                    let op_str = match cast_type {
+                    let op_str = match &cast_type {
                         DataType::F64 => "OpCastF64".to_string(),
                         DataType::U8 => "OpCastU8".to_string(),
                         DataType::U16 => "OpCastU16".to_string(),
@@ -1809,6 +1809,25 @@ impl Parser {
                         DataType::I16 => "OpCastI16".to_string(),
                         DataType::I32 => "OpCastI32".to_string(),
                         DataType::I64 => "OpCastI64".to_string(),
+                        DataType::Pointer(inner) => {
+                            let suffix = match inner.as_ref() {
+                                DataType::U8 => "U8",
+                                DataType::U16 => "U16",
+                                DataType::U32 => "U32",
+                                DataType::U64 => "U64",
+                                DataType::I8 => "I8",
+                                DataType::I16 => "I16",
+                                DataType::I32 => "I32",
+                                DataType::I64 => "I64",
+                                DataType::F64 => "F64",
+                                _ => "",
+                            };
+                            if suffix.is_empty() {
+                                "OpCastPtr".to_string()
+                            } else {
+                                format!("OpCastPtr{}", suffix)
+                            }
+                        }
                         _ => "OpCastInt".to_string(),
                     };
 
