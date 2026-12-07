@@ -5200,6 +5200,10 @@ static int try_emit_avx2_f64_update(Gen* g, WStmt* s) {
     emit_mov_imm64(b, 10, n);
     buf_bytes(b, (const uint8_t[]){0x48,0x3B,0xCA}, 3); /* cmp rcx,rdx */
     size_t vector_skip = simd_jcc_patch(b, 3);
+    if (has_mul) {
+        buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x10,0x1D}, 5);
+        emit_rip_disp32(g, wstr_prefix("float4:", lit));
+    }
     size_t vector_start = b->len;
 
     /* vmovupd ymm0,[rax+rcx*8] ; vmovupd ymm1,[rbx+rcx*8] */
@@ -5207,8 +5211,7 @@ static int try_emit_avx2_f64_update(Gen* g, WStmt* s) {
     buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x10,0x0C,0xCB}, 6);
     if (has_mul) {
         /* vmulpd ymm2,ymm1,[rip+float4:lit] ; vaddpd ymm0,ymm0,ymm2 */
-        buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x75,0x59,0x15}, 5);
-        emit_rip_disp32(g, wstr_prefix("float4:", lit));
+        buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x75,0x59,0xD3}, 5);
         buf_bytes(b, (const uint8_t[]){0xC4,0xE1,0x7D,0x58,0xC2}, 5);
     } else {
         /* vaddpd ymm0,ymm0,ymm1 */
