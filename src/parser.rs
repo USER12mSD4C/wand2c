@@ -664,6 +664,7 @@ impl Parser {
         if !toplevel_vars.is_empty() {
             program.sections.push(SectionDecl {
                 name: "__wand_global".to_string(),
+                link_name: None,
                 variables: toplevel_vars,
                 alignment: 0,
                 is_ro: false,
@@ -1397,14 +1398,37 @@ impl Parser {
 
     fn parse_section_decl(&mut self) -> Result<SectionDecl, ParseError> {
         self.step();
-        if self.current_token == Token::Dot {
+        let mut link_name = None;
+        let name;
+        if self.current_token == Token::LParen {
+            /* sect(".fs_init") uses the exact ELF section name. The Wand-side
+             * name drops a leading dot so fs_init:var keeps working. */
+            self.step();
+            let exact = match &self.current_token {
+                Token::StringLiteral(s) => s.clone(),
+                _ => return Err(self.err("Expected section name string")),
+            };
+            self.step();
+            if self.current_token != Token::RParen {
+                return Err(self.err("Expected ')' after section name"));
+            }
+            self.step();
+            let logical = exact.strip_prefix('.').unwrap_or(&exact).to_string();
+            if logical.is_empty() {
+                return Err(self.err("Section name cannot be empty"));
+            }
+            name = logical;
+            link_name = Some(exact);
+        } else {
+            if self.current_token == Token::Dot {
+                self.step();
+            }
+            name = match &self.current_token {
+                Token::Ident(n) => n.clone(),
+                _ => return Err(self.err("Expected section name")),
+            };
             self.step();
         }
-        let name = match &self.current_token {
-            Token::Ident(n) => n.clone(),
-            _ => return Err(self.err("Expected section name")),
-        };
-        self.step();
 
         let mut variables = Vec::new();
         while self.current_token != Token::Eos && self.current_token != Token::EOF {
@@ -1439,6 +1463,7 @@ impl Parser {
 
         Ok(SectionDecl {
             name,
+            link_name,
             variables,
             alignment: 0,
             is_ro: false,

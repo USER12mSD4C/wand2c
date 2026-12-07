@@ -15,7 +15,7 @@ use std::os::raw::{c_char, c_uchar};
 use std::path::Path;
 
 const WIRE_MAGIC: u32 = 0x5741_4E44; // "WAND"
-const WIRE_VERSION: u16 = 1;
+const WIRE_VERSION: u16 = 2;
 const MAX_SERIALIZE_DEPTH: usize = 128;
 const MAX_JMPTO_DEPTH: usize = 8;
 
@@ -301,6 +301,7 @@ impl Wire {
         self.u32(program.sections.len() as u32);
         for section in &program.sections {
             self.str(&section.name);
+            self.str(section.link_name.as_deref().unwrap_or(""));
             self.u32(section.variables.len() as u32);
             for var in &section.variables {
                 self.var_decl(var);

@@ -873,6 +873,19 @@ EOS
 
 `EOS` terminates the section.
 
+By default the ELF section is named `.w.<name>`. Use `sect("...")` when the
+exact ELF section name matters, for example to join a C linker-script
+registration table:
+
+```wandc
+sect(".fs_init")
+u64 entry_fn = 0;
+EOS
+```
+
+The Wand-side name drops a leading dot, so this section is accessed as
+`fs_init:entry_fn`. Other exact names are used verbatim as the Wand-side name.
+
 Access a section variable with `section:variable`.
 
 ```wandc
