@@ -7025,7 +7025,17 @@ static void compile_stmt(Gen* g, WStmt* s) {
                 uint8_t next_gpr = 8;
                 WStr skip = {0};
                 const uint8_t ptr_regs[2] = {8, 12};
+                /* Scalar locals assigned in the body are loop-carried values
+                 * such as sum accumulators; they sit on the critical path, so
+                 * bind them before loop-invariant pointer bases, which can be
+                 * reloaded from their slots instead. */
+                for (size_t i = 0; i < s->stmt1_count; i++) {
+                    collect_gpr_loop_locals(g, s->stmts1[i], &gpr_bindings,
+                                            &next_gpr);
+                }
                 for (size_t pi = 0; pi < 2; pi++) {
+                    /* A scalar binding already owns this register. */
+                    if (ptr_regs[pi] < next_gpr) continue;
                     WStr ptr_name = {0};
                     if (try_bind_invariant_pointer(g, s->stmts1, s->stmt1_count,
                                                    ptr_regs[pi], skip, &ptr_name)) {
@@ -7034,12 +7044,7 @@ static void compile_stmt(Gen* g, WStmt* s) {
                         r.reg = ptr_regs[pi];
                         RegLocalVec_push(&gpr_bindings, r);
                         skip = ptr_name;
-                        if (ptr_regs[pi] == 8) next_gpr = 9;
                     }
-                }
-                for (size_t i = 0; i < s->stmt1_count; i++) {
-                    collect_gpr_loop_locals(g, s->stmts1[i], &gpr_bindings,
-                                            &next_gpr);
                 }
                 for (size_t i = 0; i < gpr_bindings.n; i++) {
                     uint64_t off = 0;
@@ -7113,7 +7118,17 @@ static void compile_stmt(Gen* g, WStmt* s) {
                 uint8_t next_gpr = 8;
                 WStr skip = {0};
                 const uint8_t ptr_regs[2] = {8, 12};
+                /* Scalar locals assigned in the body are loop-carried values
+                 * such as sum accumulators; they sit on the critical path, so
+                 * bind them before loop-invariant pointer bases, which can be
+                 * reloaded from their slots instead. */
+                for (size_t i = 0; i < s->stmt1_count; i++) {
+                    collect_gpr_loop_locals(g, s->stmts1[i], &gpr_bindings,
+                                            &next_gpr);
+                }
                 for (size_t pi = 0; pi < 2; pi++) {
+                    /* A scalar binding already owns this register. */
+                    if (ptr_regs[pi] < next_gpr) continue;
                     WStr ptr_name = {0};
                     if (try_bind_invariant_pointer(g, s->stmts1, s->stmt1_count,
                                                    ptr_regs[pi], skip, &ptr_name)) {
@@ -7122,12 +7137,7 @@ static void compile_stmt(Gen* g, WStmt* s) {
                         r.reg = ptr_regs[pi];
                         RegLocalVec_push(&gpr_bindings, r);
                         skip = ptr_name;
-                        if (ptr_regs[pi] == 8) next_gpr = 9;
                     }
-                }
-                for (size_t i = 0; i < s->stmt1_count; i++) {
-                    collect_gpr_loop_locals(g, s->stmts1[i], &gpr_bindings,
-                                            &next_gpr);
                 }
                 for (size_t i = 0; i < gpr_bindings.n; i++) {
                     uint64_t off = 0;
