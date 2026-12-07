@@ -67,6 +67,7 @@ pub struct VarDecl {
 #[derive(Debug, Clone)]
 pub struct SectionDecl {
     pub name: String,
+    pub link_name: Option<String>,
     pub variables: Vec<VarDecl>,
     pub alignment: u32,
     pub is_ro: bool,

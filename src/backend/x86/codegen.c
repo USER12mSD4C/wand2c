@@ -23,7 +23,7 @@
 #include <string.h>
 
 #define WIRE_MAGIC 0x57414E44u
-#define WIRE_VERSION 1u
+#define WIRE_VERSION 2u
 #define MAX_READ_DEPTH 256u
 #define MAX_CONST_DEPTH 64u
 #define PAGE_SIZE 0x1000u
@@ -424,6 +424,7 @@ typedef struct {
 
 typedef struct {
     WStr name;
+    WStr link_name; /* exact ELF section name, empty for .w.<name> */
     WVar* vars;
     size_t count;
     uint32_t align;
@@ -880,6 +881,7 @@ static WProgram rd_program(Reader* r) {
     for (uint32_t i = 0; i < n; i++) {
         WSection* sect = &p.sections[i];
         sect->name = rd_str(r);
+        sect->link_name = rd_str(r);
         uint32_t vars = rd_u32(r);
         sect->count = vars;
         sect->vars = (WVar*)arena_alloc(g_arena, (size_t)(vars ? vars : 1) * sizeof(WVar));
@@ -8947,12 +8949,13 @@ typedef struct {
 
 typedef struct {
     WStr name;
+    WStr elf_name;     /* actual ELF section name: .w.<name> or link_name */
     uint32_t start;
     uint32_t size;
     uint32_t align;
     uint8_t is_ro;
     uint8_t is_noinit;
-    uint32_t name_off; /* offset of ".w.<name>" in .shstrtab */
+    uint32_t name_off; /* offset of elf_name in .shstrtab */
     uint64_t off;      /* file offset of the section contents */
 } ElfSectRange;
 
@@ -9126,12 +9129,16 @@ static void build_relocatable_elf(Gen* g, Buf* global_data) {
     size_t sects_n = 0, sects_cap = 0;
     for (size_t i = 0; i < p->section_count; i++) {
         WSection* sect = &p->sections[i];
+        WStr elf_name = sect->link_name.len
+                            ? sect->link_name
+                            : wstr_prefix(".w.", sect->name);
         uint32_t name_off = (uint32_t)shstrtab.len;
-        buf_printf(&shstrtab, ".w.%.*s", (int)sect->name.len, ELF_STR(sect->name));
+        buf_printf(&shstrtab, "%.*s", (int)elf_name.len, ELF_STR(elf_name));
         buf_u8(&shstrtab, 0);
         ELF_GROW(sects, sects_n, sects_cap, ElfSectRange);
         ElfSectRange* range = &sects[sects_n++];
         range->name = sect->name;
+        range->elf_name = elf_name;
         range->start = 0;
         range->size = 0;
         range->align = 0;
@@ -9417,8 +9424,8 @@ static void build_relocatable_elf(Gen* g, Buf* global_data) {
         }
         if (!sect_rela_name[si]) {
             sect_rela_name[si] = (uint32_t)shstrtab.len;
-            buf_printf(&shstrtab, ".rela.w.%.*s", (int)sects[si].name.len,
-                       ELF_STR(sects[si].name));
+            buf_printf(&shstrtab, ".rela%.*s", (int)sects[si].elf_name.len,
+                       ELF_STR(sects[si].elf_name));
             buf_u8(&shstrtab, 0);
             sect_rela_count++;
         }
