@@ -158,6 +158,284 @@ impl TypeChecker {
             }
         }
     }
+    fn resolve_alias(&self, dt: &DataType) -> DataType {
+        match dt {
+            DataType::Typedef(_, inner) => self.resolve_alias(inner),
+            _ => dt.clone(),
+        }
+    }
+
+    fn type_label(dt: &DataType) -> String {
+        match dt {
+            DataType::U8 => "u8".into(),
+            DataType::U16 => "u16".into(),
+            DataType::U32 => "u32".into(),
+            DataType::U64 => "u64".into(),
+            DataType::I8 => "i8".into(),
+            DataType::I16 => "i16".into(),
+            DataType::I32 => "i32".into(),
+            DataType::I64 => "i64".into(),
+            DataType::F64 => "f64".into(),
+            DataType::Void => "void".into(),
+            DataType::Pointer(inner) => format!("{}*", Self::type_label(inner)),
+            DataType::Struct(name) => name.clone(),
+            DataType::Array(inner, count) => {
+                format!("{}[{}]", Self::type_label(inner), count)
+            }
+            DataType::Typedef(name, _) => name.clone(),
+        }
+    }
+
+    fn cast_result_type(op: &str) -> Option<DataType> {
+        Some(match op {
+            "OpCastU8" => DataType::U8,
+            "OpCastU16" => DataType::U16,
+            "OpCastU32" => DataType::U32,
+            "OpCastU64" => DataType::U64,
+            "OpCastI8" => DataType::I8,
+            "OpCastI16" => DataType::I16,
+            "OpCastI32" => DataType::I32,
+            "OpCastI64" => DataType::I64,
+            "OpCastF64" => DataType::F64,
+            "OpCastInt" => DataType::U64,
+            _ => return None,
+        })
+    }
+
+    fn is_comparison(op: &str) -> bool {
+        matches!(
+            op,
+            "OpEq" | "OpNe" | "OpLt" | "OpLe" | "OpGt" | "OpGe" | "OpAnd" | "OpOr"
+        )
+    }
+
+    fn infer_expr(
+        &self,
+        e: &Expr,
+        env: &HashMap<String, DataType>,
+    ) -> Result<Option<DataType>, String> {
+        match e {
+            Expr::Number(_) => Ok(Some(DataType::U64)),
+            Expr::SignedNumber(_) => Ok(Some(DataType::I64)),
+            Expr::StringLit(_) => Ok(Some(DataType::Pointer(Box::new(DataType::U8)))),
+            Expr::Variable(name) => Ok(env.get(name).cloned()),
+            Expr::AddrOf(name) => Ok(env
+                .get(name)
+                .map(|t| DataType::Pointer(Box::new(t.clone())))),
+            Expr::AddrOfExpr(inner) => {
+                let t = self.infer_expr(inner, env)?;
+                Ok(t.map(|t| DataType::Pointer(Box::new(t))))
+            }
+            Expr::MemberAccess {
+                expr,
+                member,
+                is_arrow,
+            } => {
+                let Some(base) = self.infer_expr(expr, env)? else {
+                    return Ok(None);
+                };
+                let base = self.resolve_alias(&base);
+                let target = if *is_arrow {
+                    match base {
+                        DataType::Pointer(inner) => self.resolve_alias(&inner),
+                        DataType::Struct(_) => base,
+                        other => {
+                            return Err(format!(
+                                "member access '->' requires a struct pointer, found {}",
+                                Self::type_label(&other)
+                            ))
+                        }
+                    }
+                } else {
+                    match base {
+                        DataType::Struct(_) => base,
+                        _ => return Ok(None),
+                    }
+                };
+                if let DataType::Struct(name) = target {
+                    if let Some(st) = self.structs.get(&name) {
+                        if let Some(field) = st.fields.iter().find(|f| f.name == *member) {
+                            return Ok(Some(self.resolve_alias(&field.data_type)));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Expr::Index { expr, index } => {
+                let _ = self.infer_expr(index, env)?;
+                let Some(t) = self.infer_expr(expr, env)? else {
+                    return Ok(None);
+                };
+                match self.resolve_alias(&t) {
+                    DataType::Array(elem, _) => Ok(Some(self.resolve_alias(&elem))),
+                    DataType::Pointer(inner) => Ok(Some(self.resolve_alias(&inner))),
+                    _ => Ok(None),
+                }
+            }
+            Expr::SectionAccess { section, variable } => {
+                Ok(env.get(&format!("{}:{}", section, variable)).cloned())
+            }
+            Expr::Binary { left, op, right } => {
+                let lt = self.infer_expr(left, env)?;
+                let rt = self.infer_expr(right, env)?;
+                if let Some(cast) = Self::cast_result_type(op) {
+                    return Ok(Some(cast));
+                }
+                if Self::is_comparison(op) {
+                    return Ok(Some(DataType::U64));
+                }
+                Ok(lt.or(rt))
+            }
+            Expr::Call { name, args } => {
+                for arg in args {
+                    let _ = self.infer_expr(arg, env)?;
+                }
+                if let Some(func) = self.functions.get(name) {
+                    if let Some(ret) = func.return_types.first() {
+                        return Ok(Some(self.resolve_alias(ret)));
+                    }
+                }
+                Ok(match name.as_str() {
+                    "printf" => Some(DataType::I32),
+                    "atoi" | "strlen" => Some(DataType::U64),
+                    "mloc" | "bmloc" | "malloc" => {
+                        Some(DataType::Pointer(Box::new(DataType::U8)))
+                    }
+                    _ => None,
+                })
+            }
+            Expr::FloatLit(_) => Ok(Some(DataType::F64)),
+            Expr::ArrayInit(items) => {
+                for item in items {
+                    let _ = self.infer_expr(item, env)?;
+                }
+                Ok(None)
+            }
+            Expr::Null => Ok(Some(DataType::Pointer(Box::new(DataType::Void)))),
+        }
+    }
+
+    fn verify_type_expr(
+        &self,
+        e: &Expr,
+        env: &HashMap<String, DataType>,
+    ) -> Result<(), String> {
+        let _ = self.infer_expr(e, env)?;
+        Ok(())
+    }
+
+    fn verify_type_stmts(
+        &self,
+        stmts: &[Stmt],
+        env: &mut HashMap<String, DataType>,
+    ) -> Result<(), String> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::VarDefinition(decl) => {
+                    if let Some(init) = &decl.initial_value {
+                        self.verify_type_expr(init, env)?;
+                    }
+                    env.insert(decl.name.clone(), self.resolve_alias(&decl.data_type));
+                }
+                Stmt::Assignment { targets, value } => {
+                    for target in targets {
+                        self.verify_type_expr(target, env)?;
+                    }
+                    self.verify_type_expr(value, env)?;
+                }
+                Stmt::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.verify_type_expr(cond, env)?;
+                    let mut then_env = env.clone();
+                    self.verify_type_stmts(then_branch, &mut then_env)?;
+                    if let Some(else_branch) = else_branch {
+                        let mut else_env = env.clone();
+                        self.verify_type_stmts(else_branch, &mut else_env)?;
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    self.verify_type_expr(cond, env)?;
+                    let mut body_env = env.clone();
+                    self.verify_type_stmts(body, &mut body_env)?;
+                }
+                Stmt::For {
+                    init,
+                    cond,
+                    post,
+                    body,
+                } => {
+                    if let Some(init) = init {
+                        self.verify_type_stmts(std::slice::from_ref(init.as_ref()), env)?;
+                    }
+                    self.verify_type_expr(cond, env)?;
+                    if let Some(post) = post {
+                        self.verify_type_stmts(std::slice::from_ref(post.as_ref()), env)?;
+                    }
+                    let mut body_env = env.clone();
+                    self.verify_type_stmts(body, &mut body_env)?;
+                }
+                Stmt::Jmpto { args, .. } => {
+                    self.verify_type_stmts(args, env)?;
+                }
+                Stmt::Return(values) => {
+                    for (_, value) in values {
+                        self.verify_type_expr(value, env)?;
+                    }
+                }
+                Stmt::Critical(body) => {
+                    let mut body_env = env.clone();
+                    self.verify_type_stmts(body, &mut body_env)?;
+                }
+                Stmt::Nasm(_) => {}
+                Stmt::Match {
+                    expr,
+                    cases,
+                    default,
+                } => {
+                    self.verify_type_expr(expr, env)?;
+                    for (case, body) in cases {
+                        self.verify_type_expr(case, env)?;
+                        let mut body_env = env.clone();
+                        self.verify_type_stmts(body, &mut body_env)?;
+                    }
+                    if let Some(default) = default {
+                        let mut body_env = env.clone();
+                        self.verify_type_stmts(default, &mut body_env)?;
+                    }
+                }
+                Stmt::Expr(expr) => {
+                    self.verify_type_expr(expr, env)?;
+                }
+                Stmt::Continue | Stmt::Break => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify_types(&self, program: &Program) -> Result<(), String> {
+        for func in &program.functions {
+            let Some(body) = &func.body else {
+                continue;
+            };
+            let mut env: HashMap<String, DataType> = HashMap::new();
+            for section in &program.sections {
+                for var in &section.variables {
+                    let ty = self.resolve_alias(&var.data_type);
+                    env.insert(var.name.clone(), ty.clone());
+                    env.insert(format!("{}:{}", section.name, var.name), ty);
+                }
+            }
+            for (dt, name, _) in &func.params {
+                env.insert(name.clone(), self.resolve_alias(dt));
+            }
+            self.verify_type_stmts(body, &mut env)?;
+        }
+        Ok(())
+    }
+
     pub fn verify_calls(&self, program: &Program) -> Result<(), String> {
         for func in &program.functions {
             if func.is_irq && self.use_os {

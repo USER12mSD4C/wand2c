@@ -542,6 +542,10 @@ fn main() {
         eprintln!("\n  \x1b[31;1m[checker error]\x1b[0m {}", e);
         std::process::exit(1);
     }
+    if let Err(e) = checker.verify_types(&program) {
+        eprintln!("\n  \x1b[31;1m[checker error]\x1b[0m {}", e);
+        std::process::exit(1);
+    }
 
     for s in &program.structs {
         if let Err(e) = checker.calculate_struct_layout(&s.name) {
