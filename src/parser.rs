@@ -108,6 +108,8 @@ pub struct Parser {
     current_span: Span,
     peek_token: Token,
     peek_span: Span,
+    peek2_token: Token,
+    peek2_span: Span,
     constants: HashMap<String, u64>,
 }
 
@@ -129,9 +131,17 @@ impl Parser {
                 start: 0,
                 end: 0,
             },
+            peek2_token: Token::EOF,
+            peek2_span: Span {
+                line: 1,
+                col: 1,
+                start: 0,
+                end: 0,
+            },
             constants: HashMap::new(),
         };
 
+        p.step();
         p.step();
         p.step();
         p
@@ -140,10 +150,12 @@ impl Parser {
     fn step(&mut self) {
         self.current_token = self.peek_token.clone();
         self.current_span = self.peek_span;
+        self.peek_token = self.peek2_token.clone();
+        self.peek_span = self.peek2_span;
 
         let (tok, span) = self.lexer.next_token_with_span();
-        self.peek_token = tok;
-        self.peek_span = span;
+        self.peek2_token = tok;
+        self.peek2_span = span;
     }
 
     fn err(&self, msg: &str) -> ParseError {
@@ -290,6 +302,9 @@ impl Parser {
                 | Token::PtrInputModifier(_)
                 | Token::PtrOutputModifier(_)
                 | Token::PtrInputOutputModifier(_) => true,
+                /* `(S*)expr` is a cast, but `(a * b)` is multiplication.
+                 * Only the former has `)` after the star. */
+                Token::OpMul => self.peek2_token == Token::RParen,
                 _ => false,
             },
             _ => false,
