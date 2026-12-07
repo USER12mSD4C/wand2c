@@ -7433,6 +7433,16 @@ static int global_pointer_init_key_depth(Gen* g, WExpr* e, WStr* key,
         *key = wstr_prefix("str:", e->str);
         return 1;
     }
+    if (e->tag == 8 && wstr_starts_with(e->str, "OpCast") &&
+        e->a) {
+        /* A cast of an address does not change the address. */
+        return global_pointer_init_key_depth(g, e->a, key, depth + 1);
+    }
+    if (e->tag == 3 && e->str.ptr &&
+        map_has(&g->function_signatures, e->str.ptr, e->str.len)) {
+        *key = wstr_prefix("fn:", e->str);
+        return 1;
+    }
     if (global_init_address_key(g, e, key)) {
         return 1;
     }
@@ -7452,6 +7462,24 @@ static int global_pointer_init_key_depth(Gen* g, WExpr* e, WStr* key,
 
 static int global_pointer_init_key(Gen* g, WExpr* e, WStr* key) {
     return global_pointer_init_key_depth(g, e, key, 0);
+}
+
+/* A function address stored in any 8-byte leaf, including u64 tables such as
+ * vfs_fs_ops_t. Only casts around a function name are accepted, so ordinary
+ * integer initializers keep their value semantics. */
+static int global_fn_init_key(Gen* g, WExpr* e, WStr* key) {
+    if (!e) {
+        return 0;
+    }
+    if (e->tag == 8 && wstr_starts_with(e->str, "OpCast") && e->a) {
+        return global_fn_init_key(g, e->a, key);
+    }
+    if (e->tag == 3 && e->str.ptr &&
+        map_has(&g->function_signatures, e->str.ptr, e->str.len)) {
+        *key = wstr_prefix("fn:", e->str);
+        return 1;
+    }
+    return 0;
 }
 
 typedef struct {
@@ -7558,6 +7586,16 @@ static size_t emit_global_leaf(Gen* g, Buf* global, size_t var_start,
     if (t && t->tag == 10 && width == 8) {
         WStr key = {0};
         if (global_pointer_init_key(g, arg, &key)) {
+            GlobalPtrFixup fixup;
+            fixup.pos = at;
+            fixup.key = key;
+            GlobalPtrFixupVec_push(&g->global_ptr_fixups, fixup);
+            return pos + 1;
+        }
+    }
+    if (width == 8) {
+        WStr key = {0};
+        if (global_fn_init_key(g, arg, &key)) {
             GlobalPtrFixup fixup;
             fixup.pos = at;
             fixup.key = key;
@@ -8661,9 +8699,17 @@ static void finalize_output(Gen* g, Buf* global, WandOutputFormat format,
              * the disp32 after it chooses the module base. */
             continue;
         }
-        uint64_t local_off = 0;
-        map_get_str(&g->global_offsets, p.key, &local_off);
-        uint64_t target = (uint64_t)global_start + local_off;
+        uint64_t target = 0;
+        if (wstr_starts_with(p.key, "fn:")) {
+            WStr fname = wstr_sub(p.key, 3, p.key.len - 3);
+            if (!map_get_str(&g->function_offsets, fname, &target)) {
+                continue;
+            }
+        } else {
+            uint64_t local_off = 0;
+            map_get_str(&g->global_offsets, p.key, &local_off);
+            target = (uint64_t)global_start + local_off;
+        }
         if (p.is_rip) {
             /* RIP-relative displacements are invariant under relocation. For
              * add/sub the immediate follows disp32, so RIP at the memory
@@ -9377,7 +9423,12 @@ static void build_relocatable_elf(Gen* g, Buf* global_data) {
             sect_rela_count++;
         }
         uint64_t sym = 0;
-        map_get_str(&data_sym, ap->key, &sym);
+        if (wstr_starts_with(ap->key, "fn:")) {
+            WStr fname = wstr_sub(ap->key, 3, ap->key.len - 3);
+            map_get_str(&func_sym, fname, &sym);
+        } else {
+            map_get_str(&data_sym, ap->key, &sym);
+        }
         elf_push_u64(&sect_rela[si], (uint64_t)(ap->pos - sects[si].start));
         elf_push_u64(&sect_rela[si], ((uint64_t)(uint32_t)sym << 32) | 1u);
         elf_push_i64(&sect_rela[si], 0);
