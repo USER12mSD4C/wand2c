@@ -431,6 +431,7 @@ impl Optimizer {
                         &mut output_ptrs,
                         &mut count,
                         &env,
+                        0,
                     );
                     *body = new_body;
 
@@ -1753,6 +1754,292 @@ fn is_pointer_like(ty: &DataType) -> bool {
     }
 }
 
+/* True when a statement or one of its nested statements is a loop. */
+fn stmt_contains_loop(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::While { .. } | Stmt::For { .. } => true,
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmts_contain_loop(then_branch)
+                || else_branch.as_ref().is_some_and(|b| stmts_contain_loop(b))
+        }
+        Stmt::Match { cases, default, .. } => {
+            cases.iter().any(|(_, body)| stmts_contain_loop(body))
+                || default.as_ref().is_some_and(|d| stmts_contain_loop(d))
+        }
+        Stmt::Critical(body) => stmts_contain_loop(body),
+        Stmt::Jmpto { args, .. } => args.iter().any(stmt_contains_loop),
+        _ => false,
+    }
+}
+
+fn stmts_contain_loop(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_contains_loop)
+}
+
+/* True when a `continue` in these statements would resume the enclosing
+ * loop rather than one of the nested loops. A For post moved to the end of
+ * the body would be skipped by such a continue, so the rewrite must not
+ * apply. */
+fn stmt_has_continue_at_level(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Continue => true,
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            has_continue_at_level(then_branch)
+                || else_branch.as_ref().is_some_and(|b| has_continue_at_level(b))
+        }
+        Stmt::Match { cases, default, .. } => {
+            cases.iter().any(|(_, body)| has_continue_at_level(body))
+                || default.as_ref().is_some_and(|d| has_continue_at_level(d))
+        }
+        Stmt::Critical(body) => has_continue_at_level(body),
+        Stmt::Jmpto { args, .. } => args.iter().any(stmt_has_continue_at_level),
+        /* Continues inside a nested loop belong to that loop. */
+        _ => false,
+    }
+}
+
+fn has_continue_at_level(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_continue_at_level)
+}
+
+fn expr_mentions_name(expr: &Expr, name: &str) -> bool {
+    let is_name = |n: &str| n == name || n.rsplit(':').next() == Some(name);
+    match expr {
+        Expr::Variable(n) | Expr::AddrOf(n) => is_name(n),
+        Expr::AddrOfExpr(inner) => expr_mentions_name(inner, name),
+        Expr::MemberAccess { expr: base, .. } => expr_mentions_name(base, name),
+        Expr::SectionAccess { .. } => false,
+        Expr::Binary { left, right, .. } => {
+            expr_mentions_name(left, name) || expr_mentions_name(right, name)
+        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_mentions_name(a, name)),
+        Expr::Index { expr: base, index } => {
+            expr_mentions_name(base, name) || expr_mentions_name(index, name)
+        }
+        Expr::ArrayInit(items) => items.iter().any(|i| expr_mentions_name(i, name)),
+        _ => false,
+    }
+}
+
+fn stmt_mentions_name(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::VarDefinition(decl) => {
+            decl.name == name
+                || decl
+                    .initial_value
+                    .as_ref()
+                    .is_some_and(|init| expr_mentions_name(init, name))
+        }
+        Stmt::Assignment { targets, value } => {
+            targets.iter().any(|t| expr_mentions_name(t, name))
+                || expr_mentions_name(value, name)
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_mentions_name(cond, name)
+                || stmts_mention_name(then_branch, name)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|b| stmts_mention_name(b, name))
+        }
+        Stmt::While { cond, body } => {
+            expr_mentions_name(cond, name) || stmts_mention_name(body, name)
+        }
+        Stmt::For {
+            init,
+            cond,
+            post,
+            body,
+        } => {
+            init.as_ref().is_some_and(|i| stmt_mentions_name(i, name))
+                || expr_mentions_name(cond, name)
+                || post.as_ref().is_some_and(|p| stmt_mentions_name(p, name))
+                || stmts_mention_name(body, name)
+        }
+        Stmt::Jmpto { args, .. } => args.iter().any(|a| stmt_mentions_name(a, name)),
+        Stmt::Return(values) => values.iter().any(|(_, e)| expr_mentions_name(e, name)),
+        Stmt::Critical(body) => stmts_mention_name(body, name),
+        Stmt::Nasm(code) => code.contains(name),
+        Stmt::Match {
+            expr,
+            cases,
+            default,
+        } => {
+            expr_mentions_name(expr, name)
+                || cases.iter().any(|(ce, body)| {
+                    expr_mentions_name(ce, name) || stmts_mention_name(body, name)
+                })
+                || default.as_ref().is_some_and(|d| stmts_mention_name(d, name))
+        }
+        Stmt::Expr(expr) => expr_mentions_name(expr, name),
+        Stmt::Continue | Stmt::Break => false,
+    }
+}
+
+fn stmts_mention_name(stmts: &[Stmt], name: &str) -> bool {
+    stmts.iter().any(|s| stmt_mentions_name(s, name))
+}
+
+/* Visit every expression in a statement tree, in source order. */
+fn stmt_walk_exprs(stmt: &Stmt, visit: &mut dyn FnMut(&Expr)) {
+    let stmts = |body: &[Stmt], visit: &mut dyn FnMut(&Expr)| {
+        for s in body {
+            stmt_walk_exprs(s, visit);
+        }
+    };
+    match stmt {
+        Stmt::VarDefinition(decl) => {
+            if let Some(ref init) = decl.initial_value {
+                expr_walk(init, visit);
+            }
+        }
+        Stmt::Assignment { targets, value } => {
+            for target in targets {
+                expr_walk(target, visit);
+            }
+            expr_walk(value, visit);
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_walk(cond, visit);
+            stmts(then_branch, visit);
+            if let Some(else_b) = else_branch {
+                stmts(else_b, visit);
+            }
+        }
+        Stmt::While { cond, body } => {
+            expr_walk(cond, visit);
+            stmts(body, visit);
+        }
+        Stmt::For {
+            init,
+            cond,
+            post,
+            body,
+        } => {
+            if let Some(ref i) = init {
+                stmt_walk_exprs(i, visit);
+            }
+            expr_walk(cond, visit);
+            if let Some(ref p) = post {
+                stmt_walk_exprs(p, visit);
+            }
+            stmts(body, visit);
+        }
+        Stmt::Jmpto { args, .. } => {
+            for arg in args {
+                stmt_walk_exprs(arg, visit);
+            }
+        }
+        Stmt::Return(values) => {
+            for (_, expr) in values {
+                expr_walk(expr, visit);
+            }
+        }
+        Stmt::Critical(body) => stmts(body, visit),
+        Stmt::Match {
+            expr,
+            cases,
+            default,
+        } => {
+            expr_walk(expr, visit);
+            for (case_expr, body) in cases {
+                expr_walk(case_expr, visit);
+                stmts(body, visit);
+            }
+            if let Some(default_b) = default {
+                stmts(default_b, visit);
+            }
+        }
+        Stmt::Expr(expr) => expr_walk(expr, visit),
+        Stmt::Nasm(_) | Stmt::Continue | Stmt::Break => {}
+    }
+}
+
+fn expr_walk(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::AddrOfExpr(inner) => expr_walk(inner, visit),
+        Expr::MemberAccess { expr: base, .. } => expr_walk(base, visit),
+        Expr::Binary { left, right, .. } => {
+            expr_walk(left, visit);
+            expr_walk(right, visit);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                expr_walk(arg, visit);
+            }
+        }
+        Expr::Index { expr: base, index } => {
+            expr_walk(base, visit);
+            expr_walk(index, visit);
+        }
+        Expr::ArrayInit(items) => {
+            for item in items {
+                expr_walk(item, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/* Distinct array/struct roots used as index bases in these statements. Each
+ * root needs its own loop-invariant pointer register in the backend. */
+fn index_roots(stmts: &[Stmt]) -> HashSet<String> {
+    let mut roots = HashSet::new();
+    let mut visit = |expr: &Expr| {
+        if let Expr::Index { expr: base, .. } = expr {
+            if let Some(root) = expr_root_name(base) {
+                roots.insert(root.to_string());
+            }
+        }
+    };
+    for stmt in stmts {
+        stmt_walk_exprs(stmt, &mut visit);
+    }
+    roots
+}
+
+/* The variable updated by a canonical For post `v = v + step` (or the
+ * commuted/`v = v - step` forms). The backend register-binds exactly this
+ * shape. */
+fn induction_post_var(post: &Stmt) -> Option<String> {
+    let Stmt::Assignment { targets, value } = post else {
+        return None;
+    };
+    if targets.len() != 1 {
+        return None;
+    }
+    let Expr::Variable(name) = &targets[0] else {
+        return None;
+    };
+    let Expr::Binary { left, op, right } = value else {
+        return None;
+    };
+    let lhs_is_var = matches!(&**left, Expr::Variable(n) if n == name);
+    let rhs_is_var = matches!(&**right, Expr::Variable(n) if n == name);
+    let canonical = match op.as_str() {
+        "OpAdd" => lhs_is_var || rhs_is_var,
+        "OpSub" => lhs_is_var,
+        _ => false,
+    };
+    canonical.then(|| name.clone())
+}
+
 fn optimize_statements(
     stmts: Vec<Stmt>,
     consts: &mut HashMap<String, Expr>,
@@ -1761,6 +2048,7 @@ fn optimize_statements(
     output_ptrs: &mut HashSet<String>,
     count: &mut usize,
     env: &OptimizeEnv,
+    loop_depth: usize,
 ) -> Vec<Stmt> {
     let mut new_stmts = Vec::new();
     for stmt in stmts {
@@ -1936,6 +2224,7 @@ fn optimize_statements(
                             output_ptrs,
                             count,
                             env,
+                            loop_depth,
                         );
                         new_stmts.extend(opt_then);
                     } else if let Some(else_b) = else_branch {
@@ -1947,6 +2236,7 @@ fn optimize_statements(
                             output_ptrs,
                             count,
                             env,
+                            loop_depth,
                         );
                         new_stmts.extend(opt_else);
                     }
@@ -1961,6 +2251,7 @@ fn optimize_statements(
                         &mut then_output,
                         count,
                         env,
+                        loop_depth,
                     );
 
                     let mut else_consts = consts.clone();
@@ -1974,6 +2265,7 @@ fn optimize_statements(
                             &mut else_output,
                             count,
                             env,
+                            loop_depth,
                         ))
                     } else {
                         None
@@ -2019,6 +2311,7 @@ fn optimize_statements(
                     output_ptrs,
                     count,
                     env,
+                    loop_depth + 1,
                 );
                 new_stmts.push(Stmt::While {
                     cond,
@@ -2048,6 +2341,7 @@ fn optimize_statements(
                         output_ptrs,
                         count,
                         env,
+                        loop_depth,
                     );
                     if opt_init_vec.is_empty() {
                         None
@@ -2067,7 +2361,7 @@ fn optimize_statements(
                  * constants so facts learned in one cannot leak into the
                  * other or past the loop. */
                 let mut post_consts = consts.clone();
-                let opt_post = if let Some(p) = post {
+                let mut opt_post = if let Some(p) = post {
                     let post_wrapper = vec![*p];
                     let mut opt_post_vec = optimize_statements(
                         post_wrapper,
@@ -2077,6 +2371,7 @@ fn optimize_statements(
                         output_ptrs,
                         count,
                         env,
+                        loop_depth + 1,
                     );
                     if opt_post_vec.is_empty() {
                         None
@@ -2088,7 +2383,7 @@ fn optimize_statements(
                 };
 
                 let mut body_consts = consts.clone();
-                let opt_body = optimize_statements(
+                let mut opt_body = optimize_statements(
                     body,
                     &mut body_consts,
                     escaped,
@@ -2096,6 +2391,7 @@ fn optimize_statements(
                     output_ptrs,
                     count,
                     env,
+                    loop_depth + 1,
                 );
 
                 if let Expr::Number(0) = cond {
@@ -2104,6 +2400,34 @@ fn optimize_statements(
                         new_stmts.push(*init_stmt);
                     }
                 } else {
+                    /* The backend keeps the outermost For counter in r11,
+                     * which leaves nested loops sharing r9/r8. When that
+                     * counter is never read by the body, move the post to the
+                     * end of the body and leave the For post empty: the
+                     * counter then stays in its stack slot (only the test and
+                     * the increment need it), and the nested loop's induction
+                     * variable can take the freed register. Semantics are
+                     * unchanged because the post still runs once after every
+                     * completed iteration; a `continue` (which would skip a
+                     * moved post) disables the rewrite. The demoted counter
+                     * keeps r8 live across the body, so only rewrite when the
+                     * body indexes at most one array root and cannot need a
+                     * second loop-invariant pointer register. */
+                    if loop_depth == 0 {
+                        if let Some(post_stmt) = &opt_post {
+                            if let Some(var_name) = induction_post_var(post_stmt) {
+                                if stmts_contain_loop(&opt_body)
+                                    && !has_continue_at_level(&opt_body)
+                                    && !stmts_mention_name(&opt_body, &var_name)
+                                    && index_roots(&opt_body).len() <= 1
+                                {
+                                    *count += 1;
+                                    let post_stmt = *opt_post.take().unwrap();
+                                    opt_body.push(post_stmt);
+                                }
+                            }
+                        }
+                    }
                     new_stmts.push(Stmt::For {
                         init: opt_init,
                         cond,
@@ -2135,6 +2459,7 @@ fn optimize_statements(
                             output_ptrs,
                             count,
                             env,
+                            loop_depth,
                         ));
                     }
                 }
@@ -2152,8 +2477,16 @@ fn optimize_statements(
                 new_stmts.push(Stmt::Expr(expr));
             }
             Stmt::Critical(body) => {
-                let opt_body =
-                    optimize_statements(body, consts, escaped, reads, output_ptrs, count, env);
+                let opt_body = optimize_statements(
+                    body,
+                    consts,
+                    escaped,
+                    reads,
+                    output_ptrs,
+                    count,
+                    env,
+                    loop_depth,
+                );
                 new_stmts.push(Stmt::Critical(opt_body));
             }
             Stmt::Match {
@@ -2178,6 +2511,7 @@ fn optimize_statements(
                         output_ptrs,
                         count,
                         env,
+                        loop_depth,
                     );
                     new_cases.push((ce, opt_body));
                 }
@@ -2193,6 +2527,7 @@ fn optimize_statements(
                         output_ptrs,
                         count,
                         env,
+                        loop_depth,
                     )
                 });
 
@@ -2522,5 +2857,115 @@ mod tests {
         let mut program = empty_program_with(test_func(body));
         Optimizer::optimize_program(&mut program);
         assert_eq!(program.functions[0].body.as_ref().unwrap().len(), 1);
+    }
+
+    fn counting_for(name: &str, bound: u64, body: Vec<Stmt>) -> Stmt {
+        Stmt::For {
+            init: Some(Box::new(Stmt::VarDefinition(VarDecl {
+                name: name.to_string(),
+                data_type: DataType::U64,
+                modifier: PtrAccess::Normal,
+                initial_value: Some(Box::new(num(0))),
+                alignment: 8,
+            }))),
+            cond: bin(var(name), "OpLt", num(bound)),
+            post: Some(Box::new(Stmt::Assignment {
+                targets: vec![var(name)],
+                value: bin(var(name), "OpAdd", num(1)),
+            })),
+            body,
+        }
+    }
+
+    #[test]
+    fn outermost_counter_is_demoted_for_nested_loop() {
+        let inner = counting_for("j", 4, vec![]);
+        let outer = counting_for("k", 8, vec![inner]);
+        let mut program = empty_program_with(test_func(vec![outer]));
+        assert!(Optimizer::optimize_program(&mut program) > 0);
+
+        let body = program.functions[0].body.as_ref().unwrap();
+        match &body[0] {
+            Stmt::For {
+                post,
+                body: loop_body,
+                ..
+            } => {
+                assert!(post.is_none());
+                assert!(matches!(
+                    loop_body.last(),
+                    Some(Stmt::Assignment { targets, .. })
+                        if targets == &vec![var("k")]
+                ));
+            }
+            _ => panic!("expected for loop"),
+        }
+    }
+
+    #[test]
+    fn nested_counter_is_not_demoted() {
+        let inner = counting_for("j", 4, vec![]);
+        let nested = counting_for("i", 8, vec![inner]);
+        let outer = counting_for("k", 8, vec![nested]);
+        let mut program = empty_program_with(test_func(vec![outer]));
+        Optimizer::optimize_program(&mut program);
+
+        let body = program.functions[0].body.as_ref().unwrap();
+        let Stmt::For {
+            body: outer_body, ..
+        } = &body[0]
+        else {
+            panic!("expected for loop");
+        };
+        let Stmt::For { post, .. } = &outer_body[0] else {
+            panic!("expected nested for loop");
+        };
+        assert!(post.is_some());
+    }
+
+    #[test]
+    fn counter_demotion_skips_multiple_index_roots() {
+        let index_store = |base: &str| Stmt::Assignment {
+            targets: vec![Expr::Index {
+                expr: Box::new(var(base)),
+                index: Box::new(var("j")),
+            }],
+            value: num(1),
+        };
+        let inner = counting_for("j", 4, vec![index_store("a"), index_store("b")]);
+        let outer = counting_for("k", 8, vec![inner]);
+        let mut program = empty_program_with(test_func(vec![outer]));
+        Optimizer::optimize_program(&mut program);
+
+        let body = program.functions[0].body.as_ref().unwrap();
+        match &body[0] {
+            Stmt::For { post, .. } => assert!(post.is_some()),
+            _ => panic!("expected for loop"),
+        }
+    }
+
+    #[test]
+    fn counter_demotion_keeps_continue_semantics() {
+        let inner = counting_for("j", 4, vec![]);
+        let outer = counting_for(
+            "k",
+            8,
+            vec![
+                inner,
+                Stmt::If {
+                    cond: bin(var("x"), "OpEq", num(0)),
+                    then_branch: vec![Stmt::Continue],
+                    else_branch: None,
+                },
+            ],
+        );
+        let mut program = empty_program_with(test_func(vec![outer]));
+        Optimizer::optimize_program(&mut program);
+
+        let body = program.functions[0].body.as_ref().unwrap();
+        match &body[0] {
+            Stmt::For { post, .. } => assert!(post.is_some()),
+            _ => panic!("expected for loop"),
+        }
     }
 }
