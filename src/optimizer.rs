@@ -2367,6 +2367,7 @@ mod tests {
             enums: Vec::new(),
             constants: Vec::new(),
             sections: Vec::new(),
+            extern_vars: Vec::new(),
             functions: vec![func],
         }
     }

@@ -165,6 +165,24 @@ impl TypeChecker {
         }
     }
 
+    fn check_extern_value(&self, dt: &DataType, what: &str) -> Result<(), String> {
+        match self.resolve_alias(dt) {
+            DataType::Pointer(_) | DataType::Void => Ok(()),
+            DataType::Array(inner, _) => self.check_extern_value(&inner, what),
+            DataType::Struct(name) => {
+                if self.structs.get(&name).map_or(false, |s| s.is_extern) {
+                    Err(format!(
+                        "{} uses extern struct '{}' by value; use {}*",
+                        what, name, name
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn type_label(dt: &DataType) -> String {
         match dt {
             DataType::U8 => "u8".into(),
@@ -254,6 +272,12 @@ impl TypeChecker {
                 };
                 if let DataType::Struct(name) = target {
                     if let Some(st) = self.structs.get(&name) {
+                        if st.is_extern {
+                            return Err(format!(
+                                "extern struct '{}' has no Wand-visible fields; use a C accessor",
+                                name
+                            ));
+                        }
                         if let Some(field) = st.fields.iter().find(|f| f.name == *member) {
                             return Ok(Some(self.resolve_alias(&field.data_type)));
                         }
@@ -332,6 +356,10 @@ impl TypeChecker {
         for stmt in stmts {
             match stmt {
                 Stmt::VarDefinition(decl) => {
+                    self.check_extern_value(
+                        &decl.data_type,
+                        &format!("local '{}'", decl.name),
+                    )?;
                     if let Some(init) = &decl.initial_value {
                         self.verify_type_expr(init, env)?;
                     }
@@ -416,7 +444,21 @@ impl TypeChecker {
     }
 
     pub fn verify_types(&self, program: &Program) -> Result<(), String> {
+        for st in &program.structs {
+            for field in &st.fields {
+                self.check_extern_value(
+                    &field.data_type,
+                    &format!("field '{}.{}'", st.name, field.name),
+                )?;
+            }
+        }
         for func in &program.functions {
+            for (dt, name, _) in &func.params {
+                self.check_extern_value(dt, &format!("parameter '{}'", name))?;
+            }
+            for ret in &func.return_types {
+                self.check_extern_value(ret, &format!("return of '{}'", func.name))?;
+            }
             let Some(body) = &func.body else {
                 continue;
             };
@@ -427,6 +469,9 @@ impl TypeChecker {
                     env.insert(var.name.clone(), ty.clone());
                     env.insert(format!("{}:{}", section.name, var.name), ty);
                 }
+            }
+            for var in &program.extern_vars {
+                env.insert(var.name.clone(), self.resolve_alias(&var.data_type));
             }
             for (dt, name, _) in &func.params {
                 env.insert(name.clone(), self.resolve_alias(dt));

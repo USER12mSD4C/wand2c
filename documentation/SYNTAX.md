@@ -855,6 +855,18 @@ Use `extern` to declare a function from another module.
 extern fn external_func(u64 a, u64 b) -> u64;
 ```
 
+C types and globals can be named without copying their layout:
+
+```wandc
+extern struct VfsNode;   // opaque C struct, usable through VfsNode*
+extern u64 vfs_counter;  // C global, read/written by symbol
+```
+
+An `extern struct` is opaque: it can be used in pointer types and function
+signatures, but its fields are not visible to Wand. Use a C accessor for field
+access. `extern` variables require an object or module output format (`-fo`,
+`-p46` or `-fw`), where the symbol can stay undefined until link/load time.
+
 > Function `version` suffixes are recorded in the exports and type records of
 > continuation objects. The compiler accepts `version N` before or after the
 > return type. See [section 21](#21-functions).

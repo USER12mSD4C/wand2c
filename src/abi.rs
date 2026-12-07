@@ -998,7 +998,9 @@ pub fn generate_wexp_image(
     let func_addr_patches = gen
         .addr_patches
         .iter()
-        .filter(|(_, key, is_rip)| *is_rip && key.starts_with("fn:"))
+        .filter(|(_, key, is_rip)| {
+            *is_rip && (key.starts_with("fn:") || key.starts_with("extern:"))
+        })
         .count();
     let mut relocs = Vec::with_capacity(
         (gen.call_patches.len()
@@ -1018,7 +1020,10 @@ pub fn generate_wexp_image(
     }
     for (pos, key, is_rip) in &gen.addr_patches {
         if *is_rip {
-            if let Some(name) = key.strip_prefix("fn:") {
+            if let Some(name) = key
+                .strip_prefix("fn:")
+                .or_else(|| key.strip_prefix("extern:"))
+            {
                 let name_off = builder.strtab.insert(name);
                 relocs.extend_from_slice(&(*pos as u64).to_le_bytes());
                 relocs.extend_from_slice(&WEXP_RELOC_PC32.to_le_bytes());

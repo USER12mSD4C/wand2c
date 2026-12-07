@@ -15,7 +15,7 @@ use std::os::raw::{c_char, c_uchar};
 use std::path::Path;
 
 const WIRE_MAGIC: u32 = 0x5741_4E44; // "WAND"
-const WIRE_VERSION: u16 = 2;
+const WIRE_VERSION: u16 = 3;
 const MAX_SERIALIZE_DEPTH: usize = 128;
 const MAX_JMPTO_DEPTH: usize = 8;
 
@@ -117,6 +117,7 @@ pub fn compile_program(
             3 => "x86 backend hit its recursion limit".to_string(),
             4 => "hosted P46 format requires a main function".to_string(),
             5 => "dynamic jmpto needs -p46 or an object/module format; static output cannot resolve __wand_jmpto_loader".to_string(),
+            6 => "extern variables need an object or module output format".to_string(),
             _ => "x86 backend rejected the serialized program".to_string(),
         });
     }
@@ -279,6 +280,7 @@ impl Wire {
             }
             self.bool(s.is_union);
             self.bool(s.is_packed);
+            self.bool(s.is_extern);
             self.u32(s.alignment);
         }
 
@@ -309,6 +311,11 @@ impl Wire {
             self.u32(section.alignment);
             self.bool(section.is_ro);
             self.bool(section.is_noinit);
+        }
+
+        self.u32(program.extern_vars.len() as u32);
+        for var in &program.extern_vars {
+            self.var_decl(var);
         }
 
         self.u32(program.functions.len() as u32);

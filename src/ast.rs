@@ -52,6 +52,7 @@ pub struct StructDecl {
     pub fields: Vec<FieldDecl>,
     pub is_union: bool,
     pub is_packed: bool,
+    pub is_extern: bool,
     pub alignment: u32,
 }
 
@@ -202,5 +203,6 @@ pub struct Program {
     pub enums: Vec<EnumDecl>,
     pub constants: Vec<ConstDecl>,
     pub sections: Vec<SectionDecl>,
+    pub extern_vars: Vec<VarDecl>,
     pub functions: Vec<FuncDecl>,
 }
