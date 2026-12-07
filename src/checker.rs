@@ -1,13 +1,15 @@
 #![allow(dead_code)]
 
 use crate::ast::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct TypeChecker {
     structs: HashMap<String, StructDecl>,
     sections: HashMap<String, SectionDecl>,
     functions: HashMap<String, FuncDecl>,
     typedefs: HashMap<String, DataType>,
+    constants: HashSet<String>,
+    enums: HashMap<String, Vec<String>>,
     use_os: bool,
 }
 
@@ -18,6 +20,8 @@ impl TypeChecker {
             sections: HashMap::new(),
             functions: HashMap::new(),
             typedefs: HashMap::new(),
+            constants: HashSet::new(),
+            enums: HashMap::new(),
             use_os: false,
         }
     }
@@ -35,6 +39,15 @@ impl TypeChecker {
         }
         for (name, dt) in &program.typedefs {
             self.typedefs.insert(name.clone(), dt.clone());
+        }
+        for c in &program.constants {
+            self.constants.insert(c.name.clone());
+        }
+        for e in &program.enums {
+            self.enums.insert(
+                e.name.clone(),
+                e.values.iter().map(|v| v.name.clone()).collect(),
+            );
         }
     }
 
@@ -236,10 +249,24 @@ impl TypeChecker {
             Expr::Number(_) => Ok(Some(DataType::U64)),
             Expr::SignedNumber(_) => Ok(Some(DataType::I64)),
             Expr::StringLit(_) => Ok(Some(DataType::Pointer(Box::new(DataType::U8)))),
-            Expr::Variable(name) => Ok(env.get(name).cloned()),
-            Expr::AddrOf(name) => Ok(env
-                .get(name)
-                .map(|t| DataType::Pointer(Box::new(t.clone())))),
+            Expr::Variable(name) => {
+                if let Some(t) = env.get(name) {
+                    return Ok(Some(t.clone()));
+                }
+                if self.functions.contains_key(name) || self.constants.contains(name) {
+                    return Ok(None);
+                }
+                Err(format!("unknown identifier '{}'", name))
+            }
+            Expr::AddrOf(name) => {
+                if let Some(t) = env.get(name) {
+                    return Ok(Some(DataType::Pointer(Box::new(t.clone()))));
+                }
+                if self.functions.contains_key(name) || self.constants.contains(name) {
+                    return Ok(None);
+                }
+                Err(format!("unknown identifier '{}'", name))
+            }
             Expr::AddrOfExpr(inner) => {
                 let t = self.infer_expr(inner, env)?;
                 Ok(t.map(|t| DataType::Pointer(Box::new(t))))
@@ -297,7 +324,22 @@ impl TypeChecker {
                 }
             }
             Expr::SectionAccess { section, variable } => {
-                Ok(env.get(&format!("{}:{}", section, variable)).cloned())
+                if let Some(values) = self.enums.get(section) {
+                    if values.contains(variable) {
+                        return Ok(None);
+                    }
+                    return Err(format!(
+                        "unknown value '{}' in enum '{}'",
+                        variable, section
+                    ));
+                }
+                if let Some(t) = env.get(&format!("{}:{}", section, variable)) {
+                    return Ok(Some(t.clone()));
+                }
+                Err(format!(
+                    "unknown variable '{}' in section '{}'",
+                    variable, section
+                ))
             }
             Expr::Binary { left, op, right } => {
                 let lt = self.infer_expr(left, env)?;
