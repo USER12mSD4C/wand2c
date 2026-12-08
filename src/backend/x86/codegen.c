@@ -1422,12 +1422,18 @@ static void emit_sib_modrm(Buf* b, uint8_t reg_field, uint8_t base,
     buf_u8(b, (uint8_t)((scale_bits << 6) | ((index & 7) << 3) | (base & 7)));
 }
 
+/* movsd xmm<dst>, [base + index * scale] */
+static void emit_movsd_sib_load_xmm(Buf* b, uint8_t dst, uint8_t base,
+                                   uint8_t index, int scale_bits) {
+    buf_u8(b, 0xF2);
+    buf_u8(b, sib_rex(dst, base, index, 1));
+    buf_u8(b, 0x0F); buf_u8(b, 0x10);
+    emit_sib_modrm(b, dst, base, index, scale_bits);
+}
+
 /* movsd xmm0, [base + index * scale] */
 static void emit_movsd_sib_load(Buf* b, uint8_t base, uint8_t index, int scale_bits) {
-    buf_u8(b, 0xF2);
-    buf_u8(b, sib_rex(0, base, index, 1));
-    buf_u8(b, 0x0F); buf_u8(b, 0x10);
-    emit_sib_modrm(b, 0, base, index, scale_bits);
+    emit_movsd_sib_load_xmm(b, 0, base, index, scale_bits);
 }
 
 /* movsd [base + index * scale], xmm0 */
@@ -4792,6 +4798,146 @@ static void compile_float_to_xmm0(Gen* g, WExpr* e) {
     compile_float_to_xmm0_s(g, e, 3);
 }
 
+static int expr_has_call(Gen* g, WExpr* e);
+static int expr_has_call_deep(WExpr* e);
+static int expr_mentions_name(WExpr* e, WStr name, int addr_only);
+
+/* movapd %xmm<src>,%xmm<dst> for any two XMM registers. */
+static void emit_movapd_xmm_to_xmm(Buf* b, uint8_t src, uint8_t dst) {
+    if (src == dst) return;
+    buf_u8(b, 0x66);
+    uint8_t rex = (uint8_t)(0x40 | (dst >= 8 ? 4 : 0) | (src >= 8 ? 1 : 0));
+    if (rex != 0x40) buf_u8(b, rex);
+    buf_u8(b, 0x0F); buf_u8(b, 0x28);
+    buf_u8(b, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+/* movsd <off>(%rbp),%xmm<dst>. */
+static void emit_movsd_local_to_xmm(Buf* b, uint32_t off, uint8_t dst) {
+    buf_u8(b, 0xF2);
+    if (dst >= 8) buf_u8(b, 0x44);
+    buf_u8(b, 0x0F); buf_u8(b, 0x10);
+    buf_u8(b, (uint8_t)((off <= 127 ? 0x45 : 0x85) | ((dst & 7) << 3)));
+    if (off <= 127) buf_u8(b, (uint8_t)(-(int32_t)off));
+    else buf_u32(b, (uint32_t)(-(int32_t)off));
+}
+
+/* movsd [rip+lit],%xmm<dst> from the float constant pool. */
+static void emit_load_float_lit_xmm(Gen* g, WStr lit, uint8_t dst) {
+    Buf* b = &g->code;
+    WStr key = wstr_prefix("float:", lit);
+    buf_u8(b, 0xF2);
+    if (dst >= 8) buf_u8(b, 0x44);
+    buf_u8(b, 0x0F); buf_u8(b, 0x10);
+    buf_u8(b, (uint8_t)(0x05 | ((dst & 7) << 3)));
+    size_t pos = b->len;
+    buf_u32(b, 0);
+    AddrPatch p;
+    p.pos = pos;
+    p.key = key;
+    p.is_rip = 1;
+    p.patch_end = 0;
+    p.is_global = 0;
+    AddrPatchVec_push(&g->address_patches, p);
+    g->patch_generation++;
+}
+
+/* xmm<dst> = xmm<dst> <op> xmm<src>. */
+static void emit_float_op_xmm_to_xmm(Buf* b, int code, uint8_t src, uint8_t dst) {
+    buf_u8(b, 0xF2);
+    uint8_t rex = (uint8_t)(0x40 | (dst >= 8 ? 4 : 0) | (src >= 8 ? 1 : 0));
+    if (rex != 0x40) buf_u8(b, rex);
+    buf_u8(b, 0x0F); buf_u8(b, (uint8_t)code);
+    buf_u8(b, (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+/* xmm<dst> = xmm<dst> <op> xmm0. */
+static void emit_float_op_xmm0_to_xmm(Buf* b, int code, uint8_t dst) {
+    emit_float_op_xmm_to_xmm(b, code, 0, dst);
+}
+
+/* xmm<dst> = xmm<dst> <op> [rip+lit] from the float constant pool. */
+static void emit_float_op_xmm_mem(Gen* g, int code, uint8_t dst, WStr lit) {
+    Buf* b = &g->code;
+    WStr key = wstr_prefix("float:", lit);
+    buf_u8(b, 0xF2);
+    if (dst >= 8) buf_u8(b, 0x44);
+    buf_u8(b, 0x0F); buf_u8(b, (uint8_t)code);
+    buf_u8(b, (uint8_t)(0x05 | ((dst & 7) << 3)));
+    size_t pos = b->len;
+    buf_u32(b, 0);
+    AddrPatch p;
+    p.pos = pos;
+    p.key = key;
+    p.is_rip = 1;
+    p.patch_end = 0;
+    p.is_global = 0;
+    AddrPatchVec_push(&g->address_patches, p);
+    g->patch_generation++;
+}
+
+/* Compile a float expression straight into an XMM-bound local's register.
+ * The destination already holds the local, so the left operand can
+ * accumulate there instead of round-tripping through xmm0 after every
+ * operation. Returns 0 without emitting anything when the shape is not
+ * supported; the caller then falls back to the generic xmm0 path.
+ * Evaluation order is unchanged: the left operand is materialised first,
+ * and the right operand may not read dst_name once dst has been written. */
+static int compile_float_into_xmm(Gen* g, WExpr* e, uint8_t dst, WStr dst_name) {
+    Buf* b = &g->code;
+    if (!e) return 0;
+    if (e->tag == 11) {
+        emit_load_float_lit_xmm(g, e->str, dst);
+        return 1;
+    }
+    if (e->tag == 10 && is_float_expr(g, e)) {
+        uint8_t sib_base = 0, sib_index = 0;
+        int sib_scale = -1;
+        if (index_sib_ready(g, e, &sib_base, &sib_index, &sib_scale)) {
+            emit_movsd_sib_load_xmm(b, dst, sib_base, sib_index, sib_scale);
+            return 1;
+        }
+        compile_address(g, e, 3);
+        buf_u8(b, 0xF2);
+        if (dst >= 8) buf_u8(b, 0x44);
+        buf_u8(b, 0x0F); buf_u8(b, 0x10);
+        buf_u8(b, (uint8_t)(0x03 | ((dst & 7) << 3)));
+        return 1;
+    }
+    if (e->tag == 3 && is_float_expr(g, e)) {
+        uint64_t off = 0, access = 3;
+        uint8_t reg = 0;
+        map_get_str(&g->local_access, e->str, &access);
+        if (access != 3 || !map_get_str(&g->locals, e->str, &off)) return 0;
+        if (xmm_local_lookup(g, e->str, &reg)) {
+            emit_movapd_xmm_to_xmm(b, reg, dst);
+            return 1;
+        }
+        if (reg_local_lookup(g, e->str, &reg)) return 0;
+        emit_movsd_local_to_xmm(b, (uint32_t)off, dst);
+        return 1;
+    }
+    int code = e->tag == 8 ? float_op_code(e->str) : 0;
+    if (code && e->a && e->b && !expr_has_call_deep(e->b) &&
+        !expr_mentions_name(e->b, dst_name, 0) &&
+        compile_float_into_xmm(g, e->a, dst, dst_name)) {
+        uint64_t b_access = 3;
+        uint8_t b_reg = 0;
+        map_get_str(&g->local_access, e->b->str, &b_access);
+        if (e->b->tag == 11) {
+            emit_float_op_xmm_mem(g, code, dst, e->b->str);
+        } else if (e->b->tag == 3 && b_access == 3 && is_float_expr(g, e->b) &&
+                   xmm_local_lookup(g, e->b->str, &b_reg)) {
+            emit_float_op_xmm_to_xmm(b, code, b_reg, dst);
+        } else {
+            compile_float_to_xmm0_s(g, e->b, 3);
+            emit_float_op_xmm0_to_xmm(b, code, dst);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* True when compiling e into rax cannot clobber rbx. This holds for plain
  * stack slots, literals, binary ops with an immediate RHS, and shifts by a
  * literal count. It does not hold for generic binary ops (which use rbx as
@@ -6867,8 +7013,10 @@ static void compile_stmt(Gen* g, WStmt* s) {
                     xmm_local_lookup(g, s->name, &xmm_reg)) {
                     /* Keep f64 loop locals in an XMM register. */
                     if (is_float_expr(g, s->e1)) {
-                        compile_float_to_xmm0(g, s->e1);
-                        emit_movapd_xmm0_to_xmm(b, xmm_reg);
+                        if (!compile_float_into_xmm(g, s->e1, xmm_reg, s->name)) {
+                            compile_float_to_xmm0(g, s->e1);
+                            emit_movapd_xmm0_to_xmm(b, xmm_reg);
+                        }
                     } else {
                         compile_expr(g, s->e1, 0, 1);
                         emit_movq_gpr_to_xmm(b, 0, xmm_reg);
@@ -6950,8 +7098,11 @@ static void compile_stmt(Gen* g, WStmt* s) {
                 } else if (!copied && is_xmm_bound_f64_local(g, s->exprs[0], &target_xmm)) {
                     /* Reassign an f64 local kept in an XMM register. The RHS
                      * may read the same register; compile it before writing. */
-                    compile_float_to_xmm0(g, s->e1);
-                    emit_movapd_xmm0_to_xmm(b, target_xmm);
+                    if (!compile_float_into_xmm(g, s->e1, target_xmm,
+                                                s->exprs[0]->str)) {
+                        compile_float_to_xmm0(g, s->e1);
+                        emit_movapd_xmm0_to_xmm(b, target_xmm);
+                    }
                 } else if (!copied && direct_float_store) {
                     /* Keep the f64 value in xmm0, compute the destination in
                      * rbx, and store with movsd. This removes the rax/r10
