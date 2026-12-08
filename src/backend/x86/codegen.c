@@ -3070,6 +3070,167 @@ static int simple_int_call_arg(Gen* g, WExpr* e, int depth) {
     return 0;
 }
 
+/* A statement of the form `state:section:var = state:section:var +/- N`:
+ * a global scalar update that reads and writes only that global. Running it
+ * at a call site touches no register the argument setup depends on. The
+ * matcher is the same one compile_stmt uses for the direct RMW path, so the
+ * inline body is exactly one rip-relative memory operation. */
+static int is_section_self_addsub(Gen* g, WExpr* target, WExpr* e,
+                                  uint8_t* op, int64_t* imm);
+static void emit_rip_relative_mem_rmw(Gen* g, WStr key, uint8_t op, int64_t imm);
+
+static int guard_global_update(Gen* g, WStmt* s, uint8_t* op, int64_t* imm) {
+    if (!s || s->tag != 1 || s->expr_count != 1 || !s->exprs[0] || !s->e1) {
+        return 0;
+    }
+    return is_section_self_addsub(g, s->exprs[0], s->e1, op, imm);
+}
+
+static void emit_guard_global_update(Gen* g, WStmt* s, uint8_t op, int64_t imm) {
+    emit_rip_relative_mem_rmw(g, wstr_pair(s->exprs[0]->str, s->exprs[0]->str2),
+                             op, imm);
+}
+
+enum { GUARD_LT, GUARD_LE, GUARD_GT, GUARD_GE, GUARD_EQ, GUARD_NE };
+
+static int guard_op_kind(WStr op) {
+    if (wstr_eq_c(op, "OpLt")) return GUARD_LT;
+    if (wstr_eq_c(op, "OpLtEq")) return GUARD_LE;
+    if (wstr_eq_c(op, "OpGt")) return GUARD_GT;
+    if (wstr_eq_c(op, "OpGtEq")) return GUARD_GE;
+    if (wstr_eq_c(op, "OpEq")) return GUARD_EQ;
+    if (wstr_eq_c(op, "OpNotEq")) return GUARD_NE;
+    return -1;
+}
+
+/* Condition code that jumps to the slow path when `x <op> c` is false. */
+static uint8_t guard_slow_cc(int kind, int is_signed) {
+    switch (kind) {
+        case GUARD_LT: return is_signed ? 13 : 3; /* jge / jae */
+        case GUARD_LE: return is_signed ? 15 : 7; /* jg  / ja  */
+        case GUARD_GT: return is_signed ? 14 : 6; /* jle / jbe */
+        case GUARD_GE: return is_signed ? 12 : 2; /* jl  / jb  */
+        case GUARD_EQ: return 5;                  /* jne */
+        default:       return 4;                  /* je  */
+    }
+}
+
+/* Inline a callee's leading early-return guard at this call site. The single
+ * argument is already in rdi. A callee shaped like
+ *
+ *     fn f(x) { <global update>; if (x < C) { <global update>; return(x); } ... }
+ *
+ * costs a full call frame for the base case. Emitting the guard here turns
+ * half of the recursive calls into four instructions. The callee is left
+ * untouched, so its frame layout (and every other call path) is unchanged.
+ * Only guards whose statements are global updates and whose result is the
+ * argument itself are matched; the slow path falls through to the normal
+ * call with rdi still holding the argument. Returns 1 and stores the patch
+ * position of the jump over the call when a guard was emitted. */
+static int try_emit_early_return_guard(Gen* g, WFunc* callee, size_t* jmp_patch) {
+    if (!callee || !callee->has_body || callee->is_extern || callee->is_irq ||
+        callee->param_count != 1 || callee->body_count == 0 ||
+        callee->return_count != 1) {
+        return 0;
+    }
+    WParam* param = &callee->params[0];
+    WType* pt = resolve_named_type(g, param->type);
+    if (param->access != 3 || !pt || (pt->tag != 3 && pt->tag != 7) ||
+        type_size(g, pt) != 8) {
+        return 0;
+    }
+    WType* rt = resolve_named_type(g, callee->returns[0]);
+    if (!rt || (rt->tag != 3 && rt->tag != 7) || type_size(g, rt) != 8) {
+        return 0;
+    }
+
+    uint8_t op = 0;
+    int64_t imm = 0;
+    size_t prefix = 0;
+    while (prefix < callee->body_count &&
+           guard_global_update(g, callee->body[prefix], &op, &imm)) {
+        prefix++;
+    }
+    if (prefix >= callee->body_count) {
+        return 0;
+    }
+    WStmt* guard = callee->body[prefix];
+    if (guard->tag != 2 || guard->flag) {
+        return 0;
+    }
+    WExpr* cond = guard->e1;
+    if (!cond || cond->tag != 8 || !cond->a || !cond->b) {
+        return 0;
+    }
+    WExpr* var = NULL;
+    uint64_t lit = 0;
+    int kind = guard_op_kind(cond->str);
+    if (cond->a->tag == 3 && cond->b->tag == 0) {
+        var = cond->a;
+        lit = cond->b->num;
+    } else if (cond->a->tag == 0 && cond->b->tag == 3) {
+        var = cond->b;
+        lit = cond->a->num;
+        /* literal OP x becomes x OP' literal */
+        if (kind == GUARD_LT) kind = GUARD_GT;
+        else if (kind == GUARD_LE) kind = GUARD_GE;
+        else if (kind == GUARD_GT) kind = GUARD_LT;
+        else if (kind == GUARD_GE) kind = GUARD_LE;
+    } else {
+        return 0;
+    }
+    if (kind < 0 || !wstr_eq(var->str, param->name) || lit > INT32_MAX) {
+        return 0;
+    }
+
+    size_t then_prefix = 0;
+    while (then_prefix < guard->stmt1_count &&
+           guard_global_update(g, guard->stmts1[then_prefix], &op, &imm)) {
+        then_prefix++;
+    }
+    if (then_prefix >= guard->stmt1_count ||
+        then_prefix + 1 != guard->stmt1_count) {
+        return 0;
+    }
+    WStmt* ret = guard->stmts1[then_prefix];
+    if (ret->tag != 6 || ret->return_count != 1 || !ret->returns[0].expr ||
+        ret->returns[0].expr->tag != 3 ||
+        !wstr_eq(ret->returns[0].expr->str, param->name)) {
+        return 0;
+    }
+
+    Buf* b = &g->code;
+    buf_u8(b, 0x48); /* cmp $lit, %rdi */
+    if (lit <= 127) {
+        buf_u8(b, 0x83); buf_u8(b, 0xFF); buf_u8(b, (uint8_t)lit);
+    } else {
+        buf_u8(b, 0x81); buf_u8(b, 0xFF); buf_u32(b, (uint32_t)lit);
+    }
+    buf_u8(b, 0x0F);
+    buf_u8(b, (uint8_t)(0x80 | guard_slow_cc(kind, pt->tag == 7)));
+    size_t slow_patch = b->len;
+    buf_u32(b, 0);
+
+    for (size_t i = 0; i < prefix; i++) {
+        if (guard_global_update(g, callee->body[i], &op, &imm)) {
+            emit_guard_global_update(g, callee->body[i], op, imm);
+        }
+    }
+    for (size_t i = 0; i < then_prefix; i++) {
+        if (guard_global_update(g, guard->stmts1[i], &op, &imm)) {
+            emit_guard_global_update(g, guard->stmts1[i], op, imm);
+        }
+    }
+    buf_u8(b, 0x48); buf_u8(b, 0x89); buf_u8(b, 0xF8); /* mov %rdi,%rax */
+    buf_u8(b, 0xE9);
+    *jmp_patch = b->len;
+    buf_u32(b, 0);
+    patch_address(g, slow_patch, (int32_t)(b->len - (slow_patch + 4)));
+    /* rax now holds a return value, not a just-stored local. */
+    g->last_rax_store_len = 0;
+    return 1;
+}
+
 /* Decide whether a binary/unary operand should keep the incoming pointer
  * dereference context. Plain *i locals are also used for pointer walkers
  * (`p = p + 1`), so they stay raw inside arithmetic; *i parameters and *io
@@ -4187,6 +4348,8 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                     (pt->tag == 3 || pt->tag == 7) && type_size(g, pt) == 8 &&
                     simple_int_call_arg(g, e->args[0], 0)) {
                     compile_expr(g, e->args[0], 7, 1);
+                    size_t guard_jmp = 0;
+                    int guarded = try_emit_early_return_guard(g, callee, &guard_jmp);
                     uint32_t align_pad = 0;
                     if ((g->stack_depth % 16) != 0) {
                         buf_u8(b, 0x48); buf_u8(b, 0x83); buf_u8(b, 0xEC); buf_u8(b, 0x08);
@@ -4197,6 +4360,10 @@ static void compile_expr(Gen* g, WExpr* e, uint8_t reg, int deref_ptr) {
                     if (align_pad) {
                         buf_u8(b, 0x48); buf_u8(b, 0x83); buf_u8(b, 0xC4); buf_u8(b, 0x08);
                         g->stack_depth -= 8;
+                    }
+                    if (guarded) {
+                        patch_address(g, guard_jmp,
+                                      (int32_t)(b->len - (guard_jmp + 4)));
                     }
                     if (callee->return_count) {
                         WType* rt = resolve_named_type(g, callee->returns[0]);
