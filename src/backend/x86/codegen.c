@@ -8615,6 +8615,108 @@ static WType* pointer_type_for(Gen* g, WType* inner) {
     return t;
 }
 
+/* True when s never redefines or shadows the named parameter, never takes
+ * its address, and never runs raw asm or leaves through jmpto. Reads are
+ * fine: r12 survives calls because it is callee-saved. */
+static int stmt_keeps_param_in_reg(WStmt* s, WStr name) {
+    if (!s) {
+        return 1;
+    }
+    if (s->tag == 8 || s->tag == 5) {
+        return 0;
+    }
+    if (s->tag == 0 && wstr_eq(s->name, name)) {
+        return 0;
+    }
+    if (s->tag == 1) {
+        for (size_t i = 0; i < s->expr_count; i++) {
+            WExpr* target = s->exprs[i];
+            if (target && target->tag == 3 && wstr_eq(target->str, name)) {
+                return 0; /* assignment redefines the parameter */
+            }
+            if (expr_mentions_name(target, name, 1)) {
+                return 0; /* address of the parameter taken as a target */
+            }
+        }
+    }
+    WExpr* exprs[2] = {s->e1, s->e2};
+    for (size_t i = 0; i < 2; i++) {
+        if (expr_mentions_name(exprs[i], name, 1)) return 0;
+    }
+    for (size_t i = 0; i < s->expr_count; i++) {
+        if (expr_mentions_name(s->exprs[i], name, 1)) return 0;
+    }
+    for (size_t i = 0; i < s->return_count; i++) {
+        if (expr_mentions_name(s->returns[i].expr, name, 1)) return 0;
+    }
+    for (size_t i = 0; i < s->case_count; i++) {
+        if (expr_mentions_name(s->cases[i].expr, name, 1)) return 0;
+        for (size_t j = 0; j < s->cases[i].body_count; j++) {
+            if (!stmt_keeps_param_in_reg(s->cases[i].body[j], name)) return 0;
+        }
+    }
+    if (!stmt_keeps_param_in_reg(s->s1, name) ||
+        !stmt_keeps_param_in_reg(s->s2, name)) {
+        return 0;
+    }
+    for (size_t i = 0; i < s->stmt1_count; i++) {
+        if (!stmt_keeps_param_in_reg(s->stmts1[i], name)) return 0;
+    }
+    for (size_t i = 0; i < s->stmt2_count; i++) {
+        if (!stmt_keeps_param_in_reg(s->stmts2[i], name)) return 0;
+    }
+    return 1;
+}
+
+/* Any loop in the function body. Loops compete for r12 as a second
+ * invariant pointer base, so parameters are only pinned in loop-free
+ * functions, where r12 has no other user. */
+static int stmt_has_loop(WStmt* s) {
+    if (!s) {
+        return 0;
+    }
+    if (s->tag == 3 || s->tag == 4) {
+        return 1;
+    }
+    if (stmt_has_loop(s->s1) || stmt_has_loop(s->s2)) {
+        return 1;
+    }
+    for (size_t i = 0; i < s->stmt1_count; i++) {
+        if (stmt_has_loop(s->stmts1[i])) return 1;
+    }
+    for (size_t i = 0; i < s->stmt2_count; i++) {
+        if (stmt_has_loop(s->stmts2[i])) return 1;
+    }
+    for (size_t i = 0; i < s->case_count; i++) {
+        for (size_t j = 0; j < s->cases[i].body_count; j++) {
+            if (stmt_has_loop(s->cases[i].body[j])) return 1;
+        }
+    }
+    return 0;
+}
+
+/* A plain 8-byte scalar parameter that is never written, shadowed, or
+ * address-taken can stay in r12 (already saved by every non-IRQ prologue)
+ * for the whole function. IRQ handlers do not save r12, so they are out. */
+static int param_pinnable_in_r12(Gen* g, WFunc* f, WParam* p) {
+    if (f->is_irq || p->access != 3) {
+        return 0;
+    }
+    WType* t = resolve_named_type(g, p->type);
+    if (!t || t->tag == 8 || t->tag == 10 || t->tag == 12 ||
+        type_size(g, p->type) != 8) {
+        return 0;
+    }
+    if (map_has(&g->escaped_locals, p->name.ptr, p->name.len)) {
+        return 0;
+    }
+    for (size_t i = 0; i < f->body_count; i++) {
+        if (stmt_has_loop(f->body[i])) return 0;
+        if (!stmt_keeps_param_in_reg(f->body[i], p->name)) return 0;
+    }
+    return 1;
+}
+
 static void compile_function(Gen* g, WFunc* f) {
     g->locals.slots = NULL;
     g->local_access.slots = NULL;
@@ -8629,6 +8731,8 @@ static void compile_function(Gen* g, WFunc* f) {
     g->suppress_deref_var = (WStr){0};
     g->stack_depth = 0;
     g->loop_stack.n = 0;
+    size_t reg_base = g->reg_locals.n;
+    int pinned_param = 0;
 
     if (f->has_body) {
         for (size_t i = 0; i < f->body_count; i++) {
@@ -8698,6 +8802,16 @@ static void compile_function(Gen* g, WFunc* f) {
             float_param_pos++;
         } else if (!is_float && int_param_pos < 6) {
             emit_mem_store(b, int_regs[int_param_pos], off, var_size);
+            if (!pinned_param && param_pinnable_in_r12(g, f, p)) {
+                /* Keep the parameter in r12 as well as its stack slot.
+                 * Reads then use the register and survive calls. */
+                emit_mov_reg_to_reg(b, int_regs[int_param_pos], 12);
+                RegLocal rl = {0};
+                rl.name = p->name;
+                rl.reg = 12;
+                RegLocalVec_push(&g->reg_locals, rl);
+                pinned_param = 1;
+            }
             int_param_pos++;
         } else {
             emit_load_stack_param(b, off, var_size ? var_size : 8, stack_param_pos);
@@ -8729,6 +8843,7 @@ static void compile_function(Gen* g, WFunc* f) {
         buf_u8(b, 0x5D);
         emit_function_epilogue(g);
     }
+    g->reg_locals.n = reg_base;
 }
 
 static void patch_rel32(Buf* b, size_t pos, uint64_t target, int64_t extra) {
