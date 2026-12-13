@@ -450,8 +450,22 @@ impl Lexer {
     fn read_string_literal(&mut self) -> Token {
         self.step();
         let mut s = String::new();
-        while self.pos < self.input.len() && self.current() != '"' {
-            s.push(self.current());
+        while self.pos < self.input.len() {
+            let c = self.current();
+            if c == '"' {
+                break;
+            }
+            if c == '\\' && self.pos + 1 < self.input.len() {
+                // Keep the escape sequence verbatim (the C backend
+                // interprets \n, \r, \\, \" etc.); an escaped quote
+                // must not terminate the literal.
+                s.push(c);
+                self.step();
+                s.push(self.current());
+                self.step();
+                continue;
+            }
+            s.push(c);
             self.step();
         }
         self.step();
