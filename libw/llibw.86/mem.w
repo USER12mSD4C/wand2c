@@ -82,7 +82,11 @@ fn malloc(u64 size) -> u8* {
                     }
                     u64* p_free_out*o = current + 8;
                     p_free_out = 0;
-                    heap:scan_pos = current + total_block_size;
+                    if (b_size >= total_block_size + 24) {
+                        heap:scan_pos = current + total_block_size;
+                    } else {
+                        heap:scan_pos = current + b_size;
+                    }
                     return(current + 16);
                 }
             }
