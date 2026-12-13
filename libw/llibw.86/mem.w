@@ -6,6 +6,8 @@ sect.heap
     u8* arena_start = null;
     u64 arena_size = 0;
     u64 offset = 0;
+    u8* scan_pos = null;
+    u64 free_exists = 0;
 EOS
 
 fn mem_grow(u64 need) -> u64 {
@@ -20,6 +22,7 @@ fn mem_grow(u64 need) -> u64 {
     }
     heap:arena_start = nm;
     heap:arena_size = new_size;
+    heap:scan_pos = null;
     return(1);
 }
 
@@ -44,21 +47,54 @@ fn malloc(u64 size) -> u8* {
     }
     u64 total_block_size = aligned_size + 16;
 
-    u8* current = heap:arena_start;
-    u8* end = heap:arena_start + heap:offset;
-    while (current < end) {
-        u64* p_size*i = current;
-        u64 b_size = p_size;
-        u64* p_free*i = current + 8;
-        u64 b_free = p_free;
-        if (b_free == 1) {
-            if (b_size >= total_block_size) {
-                u64* p_free_out*o = current + 8;
-                p_free_out = 0;
-                return(current + 16);
+    // Next-fit scan: starting from the last allocation makes bump-only
+    // workloads (no frees) O(1) per malloc instead of an O(n) arena walk
+    // on every call, which made n allocations cost O(n^2) overall.
+    u8* start = heap:arena_start;
+    u8* end = heap:arena_start;
+    u8* current = start;
+    u64 wrapped = 0;
+    if (heap:free_exists == 1) {
+      if (heap:scan_pos != null && heap:scan_pos >= heap:arena_start && heap:scan_pos < heap:arena_start + heap:offset) {
+        start = heap:scan_pos;
+      }
+      end = heap:arena_start + heap:offset;
+      current = start;
+    }
+    while (heap:free_exists == 1) {
+        while (current < end) {
+            u64* p_size*i = current;
+            u64 b_size = p_size;
+            if (b_size == 0) { break; }
+            u64* p_free*i = current + 8;
+            u64 b_free = p_free;
+            if (b_free == 1) {
+                if (b_size >= total_block_size) {
+                    if (b_size >= total_block_size + 24) {
+                        u8* nb = current + total_block_size;
+                        u64* p_ns*o = nb;
+                        p_ns = b_size - total_block_size;
+                        u64* p_nf*o = nb + 8;
+                        p_nf = 1;
+                        heap:free_exists = 1;
+                        u64* p_cs*o = current;
+                        p_cs = total_block_size;
+                    }
+                    u64* p_free_out*o = current + 8;
+                    p_free_out = 0;
+                    heap:scan_pos = current + total_block_size;
+                    return(current + 16);
+                }
             }
+            current = current + b_size;
         }
-        current = current + b_size;
+        if (wrapped == 1 || start == heap:arena_start) {
+            heap:free_exists = 0;
+            break;
+        }
+        wrapped = 1;
+        current = heap:arena_start;
+        end = start;
     }
 
     if ((heap:offset + total_block_size) > heap:arena_size) {
@@ -71,6 +107,7 @@ fn malloc(u64 size) -> u8* {
     u64* p_free_out*o = block + 8;
     p_free_out = 0;
     heap:offset = heap:offset + total_block_size;
+    heap:scan_pos = block + total_block_size;
     return(block + 16);
 }
 
@@ -85,6 +122,7 @@ fn calloc(u64 num, u64 size) -> u8* {
 
 fn mfree(u8* ptr) {
     if (ptr != null) {
+        heap:free_exists = 1;
         u8* block = ptr - 16;
         u64* p_free*o = block + 8;
         p_free = 1;
@@ -117,4 +155,6 @@ fn mrealloc(u8* ptr, u64 new_size) -> u8* {
 
 fn mfree_all() {
     heap:offset = 0;
+    heap:free_exists = 0;
+    heap:scan_pos = null;
 }
