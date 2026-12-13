@@ -2620,6 +2620,27 @@ static void unescape_string(WStr raw, Buf* out) {
                 case 'r': buf_u8(out, 13); i += 2; continue;
                 case '"': buf_u8(out, 34); i += 2; continue;
                 case '\\': buf_u8(out, 92); i += 2; continue;
+                case 'e': buf_u8(out, 27); i += 2; continue;
+                case 'x': {
+                    uint32_t value = 0;
+                    uint32_t count = 0;
+                    uint32_t j = i + 2;
+                    while (j < len && count < 2 &&
+                           ((p[j] >= '0' && p[j] <= '9') ||
+                            (p[j] >= 'a' && p[j] <= 'f') ||
+                            (p[j] >= 'A' && p[j] <= 'F'))) {
+                        value *= 16;
+                        if (p[j] >= '0' && p[j] <= '9') value += (uint32_t)(p[j] - '0');
+                        else if (p[j] >= 'a' && p[j] <= 'f') value += (uint32_t)(p[j] - 'a' + 10);
+                        else value += (uint32_t)(p[j] - 'A' + 10);
+                        j++;
+                        count++;
+                    }
+                    if (count > 0) { buf_u8(out, (uint8_t)value); i = j; continue; }
+                    buf_u8(out, p[i]);
+                    i++;
+                    continue;
+                }
                 default:
                     if (c >= '0' && c <= '7') {
                         uint8_t value = 0;
