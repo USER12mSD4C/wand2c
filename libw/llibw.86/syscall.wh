@@ -57,7 +57,7 @@ extern fn sys_epoll_create(u64 flags) -> u64;
 extern fn sys_epoll_ctl(u64 epfd, u64 op, u64 fd, u8* event) -> u64;
 extern fn sys_epoll_wait(u64 epfd, u8* events, u64 maxevents, u64 timeout) -> u64;
 extern fn mloc(u64 hint, u64 size) -> u8*;
-extern fn mfree(u8* ptr);
+extern fn mfree_map(u8* ptr);
 extern fn sys_mkdir(u8* path, u64 mode) -> u64;
 extern fn sys_rmdir(u8* path) -> u64;
 extern fn syscall_error(u64 ret) -> u64;

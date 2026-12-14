@@ -226,7 +226,7 @@ export fn mloc(u64 hint, u64 size) -> u8* {
     return(addr + 8);
 }
 
-export fn mfree(u8* ptr) {
+export fn mfree_map(u8* ptr) {
     u64 addr = ptr - 8;
     u64* header = addr;
     u64 size = header[0];
