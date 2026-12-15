@@ -7049,16 +7049,43 @@ static int nasm_try_generic(Gen* g, char* t) {
     Buf* b = &g->code;
     char mn[24];
     size_t mi = 0;
+    char lbuf[512];
+    size_t llen = strlen(t);
+    if (llen >= sizeof(lbuf)) { return 0; }
+    memcpy(lbuf, t, llen + 1);
+    t = lbuf;
     while (t[mi] && t[mi] != ' ' && t[mi] != '\t' && mi < sizeof(mn) - 1) {
         mn[mi] = t[mi];
         mi++;
     }
     mn[mi] = '\0';
-    if (!strcmp(mn, "mov")) { return 0; }
     if (t[mi] == '\0') { return 0; }
     char* ops[4];
     int nops = nasm_split_ops(t + mi + 1, ops, 4);
     if (nops < 2) { return 0; }
+    /* mov reg, [reg+disp] / mov [reg+disp], reg (GP memory forms) */
+    if (!strcmp(mn, "mov") && nops == 2) {
+        uint8_t r1, r2;
+        uint32_t sz1, sz2;
+        int32_t disp;
+        if (nasm_reg_size(wstr_lit(ops[0]), &r1, &sz1) && sz1 != 1 &&
+            nasm_memop_c(ops[1], &r2, &disp)) {
+            if (sz1 == 2) { buf_u8(b, 0x66); }
+            nasm_emit_rex(b, sz1 == 8, r1 >= 8, r2 >= 8);
+            buf_u8(b, 0x8B);
+            nasm_emit_modrm_mem(b, r1, r2, disp);
+            return 1;
+        }
+        if (nasm_memop_c(ops[0], &r2, &disp) &&
+            nasm_reg_size(wstr_lit(ops[1]), &r1, &sz1) && sz1 != 1) {
+            if (sz1 == 2) { buf_u8(b, 0x66); }
+            nasm_emit_rex(b, sz1 == 8, r1 >= 8, r2 >= 8);
+            buf_u8(b, 0x89);
+            nasm_emit_modrm_mem(b, r1, r2, disp);
+            return 1;
+        }
+        return 0;
+    }
 
     /* Scalar ALU: add/or/and/sub/xor/cmp dst, src|imm */
     {
@@ -7176,6 +7203,19 @@ static int nasm_try_generic(Gen* g, char* t) {
             return 1;
         }
     }
+    /* sha1rnds4 xmmD, xmmS, imm8 */
+    if (!strcmp(mn, "sha1rnds4") && nops == 3) {
+        uint8_t da, sb;
+        long imm;
+        if (!nasm_xmm_c(ops[0], &da)) { return 0; }
+        if (!nasm_xmm_c(ops[1], &sb)) { return 0; }
+        if (!nasm_imm_full(ops[2], &imm)) { return 0; }
+        nasm_emit_rex(b, 0, da >= 8, sb >= 8);
+        buf_u8(b, 0x0F); buf_u8(b, 0x3A); buf_u8(b, 0xCC);
+        buf_u8(b, (uint8_t)(0xC0 | ((da & 7) << 3) | (sb & 7)));
+        buf_u8(b, (uint8_t)imm);
+        return 1;
+    }
     /* sha256rnds2 xmmA, xmmB, xmm0 (WK in implicit xmm0) */
     if (!strcmp(mn, "sha256rnds2") && nops == 3) {
         uint8_t da, sb;
@@ -7224,6 +7264,9 @@ static int nasm_try_generic(Gen* g, char* t) {
         static const uint8_t o_pshufb[] = {0x0F, 0x38, 0x00};
         static const uint8_t o_msg1[] = {0x0F, 0x38, 0xCC};
         static const uint8_t o_msg2[] = {0x0F, 0x38, 0xCD};
+        static const uint8_t o_sha1nexte[] = {0x0F, 0x38, 0xC8};
+        static const uint8_t o_sha1msg1[] = {0x0F, 0x38, 0xC9};
+        static const uint8_t o_sha1msg2[] = {0x0F, 0x38, 0xCA};
         static const uint8_t o_movdq_ld[] = {0x0F, 0x6F};
         int is_sse = 1;
         if (!strcmp(mn, "pxor")) { opb = o_pxor; n_op = 2; legacy = 0x66; }
@@ -7235,6 +7278,9 @@ static int nasm_try_generic(Gen* g, char* t) {
         else if (!strcmp(mn, "pshufb")) { opb = o_pshufb; n_op = 3; legacy = 0x66; }
         else if (!strcmp(mn, "sha256msg1")) { opb = o_msg1; n_op = 3; }
         else if (!strcmp(mn, "sha256msg2")) { opb = o_msg2; n_op = 3; }
+        else if (!strcmp(mn, "sha1nexte")) { opb = o_sha1nexte; n_op = 3; }
+        else if (!strcmp(mn, "sha1msg1")) { opb = o_sha1msg1; n_op = 3; }
+        else if (!strcmp(mn, "sha1msg2")) { opb = o_sha1msg2; n_op = 3; }
         else if (!strcmp(mn, "movdqu")) { opb = o_movdq_ld; n_op = 2; legacy = 0xF3; is_store = 1; }
         else if (!strcmp(mn, "movdqa")) { opb = o_movdq_ld; n_op = 2; legacy = 0x66; is_store = 1; }
         else { is_sse = 0; }
