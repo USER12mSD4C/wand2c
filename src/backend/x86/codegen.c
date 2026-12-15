@@ -7182,8 +7182,8 @@ static int nasm_try_generic(Gen* g, char* t) {
         if (!nasm_xmm_c(ops[0], &da)) { return 0; }
         if (!nasm_xmm_c(ops[1], &sb)) { return 0; }
         if (strcmp(ops[2], "xmm0") != 0) { return 0; }
-        nasm_emit_rex(b, 0, sb >= 8, da >= 8);
-        buf_u8(b, 0x0F); buf_u8(b, 0x38); buf_u8(b, 0xCC);
+        nasm_emit_rex(b, 0, da >= 8, sb >= 8);
+        buf_u8(b, 0x0F); buf_u8(b, 0x38); buf_u8(b, 0xCB);
         buf_u8(b, (uint8_t)(0xC0 | ((da & 7) << 3) | (sb & 7)));
         return 1;
     }
@@ -7223,7 +7223,7 @@ static int nasm_try_generic(Gen* g, char* t) {
         static const uint8_t o_por[] = {0x0F, 0xEB};
         static const uint8_t o_pshufb[] = {0x0F, 0x38, 0x00};
         static const uint8_t o_msg1[] = {0x0F, 0x38, 0xC8};
-        static const uint8_t o_msg2[] = {0x0F, 0x38, 0xC9};
+        static const uint8_t o_msg2[] = {0x0F, 0x38, 0xCD};
         static const uint8_t o_movdq_ld[] = {0x0F, 0x6F};
         int is_sse = 1;
         if (!strcmp(mn, "pxor")) { opb = o_pxor; n_op = 2; legacy = 0x66; }
