@@ -6936,6 +6936,333 @@ static int nasm_reg_size(WStr s, uint8_t* reg, uint32_t* size) {
     if (wstr_eq_c(s, "cl")) { *reg = 1; *size = 1; return 1; }
     if (wstr_eq_c(s, "dl")) { *reg = 2; *size = 1; return 1; }
     if (wstr_eq_c(s, "bl")) { *reg = 3; *size = 1; return 1; }
+    if (s.len >= 2 && s.ptr[0] == 'r' && s.ptr[1] >= '0' && s.ptr[1] <= '9') {
+        int v = 0;
+        size_t i = 1;
+        while (i < s.len && s.ptr[i] >= '0' && s.ptr[i] <= '9') {
+            v = v * 10 + (s.ptr[i] - '0');
+            i++;
+        }
+        if (v >= 8 && v <= 15) {
+            if (i == s.len) { *reg = (uint8_t)v; *size = 8; return 1; }
+            if (i + 1 == s.len) {
+                if (s.ptr[i] == 'd') { *reg = (uint8_t)v; *size = 4; return 1; }
+                if (s.ptr[i] == 'w') { *reg = (uint8_t)v; *size = 2; return 1; }
+                if (s.ptr[i] == 'b') { *reg = (uint8_t)v; *size = 1; return 1; }
+            }
+        }
+    }
+    return 0;
+}
+
+
+static int nasm_xmm_reg(WStr s, uint8_t* reg) {
+    if (s.len < 4 || s.len > 5) { return 0; }
+    if (s.ptr[0] != 'x' || s.ptr[1] != 'm' || s.ptr[2] != 'm') { return 0; }
+    int v = 0;
+    for (size_t i = 3; i < s.len; i++) {
+        if (s.ptr[i] < '0' || s.ptr[i] > '9') { return 0; }
+        v = v * 10 + (s.ptr[i] - '0');
+    }
+    if (v > 15) { return 0; }
+    *reg = (uint8_t)v;
+    return 1;
+}
+
+static int nasm_xmm_c(const char* s, uint8_t* reg) {
+    return nasm_xmm_reg(wstr_lit(s), reg);
+}
+
+static int nasm_memop_c(const char* s, uint8_t* base, int32_t* disp) {
+    size_t n = strlen(s);
+    if (n < 3 || s[0] != '[' || s[n - 1] != ']') { return 0; }
+    const char* p = s + 1;
+    const char* q = p;
+    while (*q && *q != '+' && *q != '-' && *q != ']') { q++; }
+    char tmp[8];
+    size_t tl = (size_t)(q - p);
+    if (tl == 0 || tl >= sizeof(tmp)) { return 0; }
+    memcpy(tmp, p, tl);
+    tmp[tl] = '\0';
+    uint8_t r = 0;
+    uint32_t sz = 0;
+    if (!nasm_reg_size(wstr_lit(tmp), &r, &sz) || sz != 8) { return 0; }
+    *base = r;
+    if (*q == ']') { *disp = 0; return 1; }
+    char* end = NULL;
+    long v = strtol(q, &end, 10);
+    if (end != s + n - 1 || *end != ']') { return 0; }
+    *disp = (int32_t)v;
+    return 1;
+}
+
+static void nasm_emit_rex(Buf* b, int w, int r_ext, int b_ext) {
+    uint8_t rex = (uint8_t)(0x40 | (w ? 8 : 0) | (r_ext ? 4 : 0) | (b_ext ? 1 : 0));
+    if (rex != 0x40) { buf_u8(b, rex); }
+}
+
+static void nasm_emit_modrm_mem(Buf* b, uint8_t regf, uint8_t base, int32_t disp) {
+    uint8_t rm = base & 7;
+    if (disp == 0 && rm != 5) {
+        buf_u8(b, (uint8_t)(0x00 | ((regf & 7) << 3) | rm));
+    } else if (disp >= -128 && disp <= 127) {
+        buf_u8(b, (uint8_t)(0x40 | ((regf & 7) << 3) | rm));
+        buf_u8(b, (uint8_t)disp);
+    } else {
+        buf_u8(b, (uint8_t)(0x80 | ((regf & 7) << 3) | rm));
+        buf_u32(b, (uint32_t)disp);
+    }
+}
+
+static void nasm_emit_opbytes(Buf* b, const uint8_t* op, int n_op, int legacy, int r_ext, int b_ext) {
+    if (legacy) { buf_u8(b, (uint8_t)legacy); }
+    nasm_emit_rex(b, 0, r_ext, b_ext);
+    for (int i = 0; i < n_op; i++) { buf_u8(b, op[i]); }
+}
+
+static int nasm_split_ops(char* s, char** ops, int maxops) {
+    int n = 0;
+    char* p = s;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') { p++; }
+        if (!*p) { break; }
+        if (n >= maxops) { return -1; }
+        ops[n++] = p;
+        while (*p && *p != ',') { p++; }
+        if (*p == ',') { *p = '\0'; p++; }
+        char* e = ops[n - 1] + strlen(ops[n - 1]);
+        while (e > ops[n - 1] && (e[-1] == ' ' || e[-1] == '\t')) { e--; *e = '\0'; }
+    }
+    return n;
+}
+
+static int nasm_imm_full(const char* s, long* out) {
+    if (!*s) { return 0; }
+    char* end = NULL;
+    long v = strtol(s, &end, 10);
+    if (*end != '\0') { return 0; }
+    *out = v;
+    return 1;
+}
+
+static int nasm_try_generic(Gen* g, char* t) {
+    Buf* b = &g->code;
+    char mn[24];
+    size_t mi = 0;
+    while (t[mi] && t[mi] != ' ' && t[mi] != '\t' && mi < sizeof(mn) - 1) {
+        mn[mi] = t[mi];
+        mi++;
+    }
+    mn[mi] = '\0';
+    if (!strcmp(mn, "mov")) { return 0; }
+    if (t[mi] == '\0') { return 0; }
+    char* ops[4];
+    int nops = nasm_split_ops(t + mi + 1, ops, 4);
+    if (nops < 2) { return 0; }
+
+    /* Scalar ALU: add/or/and/sub/xor/cmp dst, src|imm */
+    {
+        uint8_t op = 0, digit = 0;
+        int is_alu = 1;
+        if (!strcmp(mn, "add")) { op = 0x01; digit = 0; }
+        else if (!strcmp(mn, "or")) { op = 0x09; digit = 1; }
+        else if (!strcmp(mn, "and")) { op = 0x21; digit = 4; }
+        else if (!strcmp(mn, "sub")) { op = 0x29; digit = 5; }
+        else if (!strcmp(mn, "xor")) { op = 0x31; digit = 6; }
+        else if (!strcmp(mn, "cmp")) { op = 0x39; digit = 7; }
+        else { is_alu = 0; }
+        if (is_alu) {
+            uint8_t dreg, sreg;
+            uint32_t dsize, ssize;
+            long imm;
+            if (!nasm_reg_size(wstr_lit(ops[0]), &dreg, &dsize)) { return 0; }
+            if (dsize == 1) { return 0; }
+            if (nasm_reg_size(wstr_lit(ops[1]), &sreg, &ssize)) {
+                if (dsize == 2) { buf_u8(b, 0x66); }
+                nasm_emit_rex(b, dsize == 8, sreg >= 8, dreg >= 8);
+                buf_u8(b, op);
+                buf_u8(b, (uint8_t)(0xC0 | ((sreg & 7) << 3) | (dreg & 7)));
+                return 1;
+            }
+            if (nasm_imm_full(ops[1], &imm)) {
+                if (dsize == 2) { buf_u8(b, 0x66); }
+                nasm_emit_rex(b, dsize == 8, 0, dreg >= 8);
+                buf_u8(b, 0x81);
+                buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (dreg & 7)));
+                if (dsize == 2) { buf_u16(b, (uint16_t)imm); }
+                else { buf_u32(b, (uint32_t)(int32_t)imm); }
+                return 1;
+            }
+            return 0;
+        }
+    }
+    /* Shifts by imm8: rol/ror/shl/shr/sar reg, imm */
+    {
+        uint8_t digit = 0;
+        int is_shift = 1;
+        if (!strcmp(mn, "rol")) { digit = 0; }
+        else if (!strcmp(mn, "ror")) { digit = 1; }
+        else if (!strcmp(mn, "shl")) { digit = 4; }
+        else if (!strcmp(mn, "shr")) { digit = 5; }
+        else if (!strcmp(mn, "sar")) { digit = 7; }
+        else { is_shift = 0; }
+        if (is_shift) {
+            uint8_t dreg;
+            uint32_t dsize;
+            long imm;
+            if (!nasm_reg_size(wstr_lit(ops[0]), &dreg, &dsize)) { return 0; }
+            if (dsize == 1 || !nasm_imm_full(ops[1], &imm)) { return 0; }
+            if (dsize == 2) { buf_u8(b, 0x66); }
+            nasm_emit_rex(b, dsize == 8, 0, dreg >= 8);
+            buf_u8(b, 0xC1);
+            buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (dreg & 7)));
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+    }
+    /* movd xmm, r32 / movd r32, xmm */
+    if (!strcmp(mn, "movd") && nops == 2) {
+        uint8_t xd, sg;
+        uint32_t ssz;
+        if (nasm_xmm_c(ops[0], &xd) && nasm_reg_size(wstr_lit(ops[1]), &sg, &ssz)) {
+            buf_u8(b, 0x66);
+            nasm_emit_rex(b, 0, xd >= 8, sg >= 8);
+            buf_u8(b, 0x0F); buf_u8(b, 0x6E);
+            buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (sg & 7)));
+            return 1;
+        }
+        if (nasm_reg_size(wstr_lit(ops[0]), &sg, &ssz) && nasm_xmm_c(ops[1], &xd)) {
+            buf_u8(b, 0x66);
+            nasm_emit_rex(b, 0, sg >= 8, xd >= 8);
+            buf_u8(b, 0x0F); buf_u8(b, 0x7E);
+            buf_u8(b, (uint8_t)(0xC0 | ((sg & 7) << 3) | (xd & 7)));
+            return 1;
+        }
+        return 0;
+    }
+    /* pinsrd xmm, r32, imm8 */
+    if (!strcmp(mn, "pinsrd") && nops == 3) {
+        uint8_t xd, sg;
+        uint32_t ssz;
+        long imm;
+        if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
+        if (!nasm_reg_size(wstr_lit(ops[1]), &sg, &ssz)) { return 0; }
+        if (!nasm_imm_full(ops[2], &imm)) { return 0; }
+        buf_u8(b, 0x66);
+        nasm_emit_rex(b, 0, xd >= 8, sg >= 8);
+        buf_u8(b, 0x0F); buf_u8(b, 0x3A); buf_u8(b, 0x22);
+        buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (sg & 7)));
+        buf_u8(b, (uint8_t)imm);
+        return 1;
+    }
+    /* psrad/pslld/psrld xmm, imm8 */
+    {
+        uint8_t digit = 0;
+        int is_pshift = 1;
+        if (!strcmp(mn, "psrld")) { digit = 2; }
+        else if (!strcmp(mn, "psrad")) { digit = 4; }
+        else if (!strcmp(mn, "pslld")) { digit = 6; }
+        else { is_pshift = 0; }
+        if (is_pshift && nops == 2) {
+            uint8_t xd;
+            long imm;
+            if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
+            if (!nasm_imm_full(ops[1], &imm)) { return 0; }
+            buf_u8(b, 0x66);
+            nasm_emit_rex(b, 0, 0, xd >= 8);
+            buf_u8(b, 0x0F); buf_u8(b, 0x72);
+            buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (xd & 7)));
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+    }
+    /* sha256rnds2 xmmA, xmmB, xmm0 (WK in implicit xmm0) */
+    if (!strcmp(mn, "sha256rnds2") && nops == 3) {
+        uint8_t da, sb;
+        if (!nasm_xmm_c(ops[0], &da)) { return 0; }
+        if (!nasm_xmm_c(ops[1], &sb)) { return 0; }
+        if (strcmp(ops[2], "xmm0") != 0) { return 0; }
+        nasm_emit_rex(b, 0, sb >= 8, da >= 8);
+        buf_u8(b, 0x0F); buf_u8(b, 0x38); buf_u8(b, 0xCC);
+        buf_u8(b, (uint8_t)(0xC0 | ((da & 7) << 3) | (sb & 7)));
+        return 1;
+    }
+    /* pshufd xmm, xmm|[mem], imm8 */
+    if (!strcmp(mn, "pshufd") && nops == 3) {
+        uint8_t xd, xs, base;
+        long imm;
+        int32_t disp;
+        static const uint8_t opb[] = {0x0F, 0x70};
+        if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
+        if (!nasm_imm_full(ops[2], &imm)) { return 0; }
+        if (nasm_xmm_c(ops[1], &xs)) {
+            nasm_emit_opbytes(b, opb, 2, 0x66, xs >= 8, xd >= 8);
+            buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (xs & 7)));
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+        if (nasm_memop_c(ops[1], &base, &disp)) {
+            nasm_emit_opbytes(b, opb, 2, 0x66, xd >= 8, base >= 8);
+            nasm_emit_modrm_mem(b, xd, base, disp);
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+        return 0;
+    }
+    /* Two-operand SSE register/memory ops */
+    {
+        const uint8_t* opb = NULL;
+        int n_op = 0;
+        int legacy = 0;
+        int is_store = 0;
+        static const uint8_t o_pxor[] = {0x0F, 0xEF};
+        static const uint8_t o_paddd[] = {0x0F, 0xFE};
+        static const uint8_t o_psubd[] = {0x0F, 0xFA};
+        static const uint8_t o_pand[] = {0x0F, 0xDB};
+        static const uint8_t o_pandn[] = {0x0F, 0xDF};
+        static const uint8_t o_por[] = {0x0F, 0xEB};
+        static const uint8_t o_pshufb[] = {0x0F, 0x38, 0x00};
+        static const uint8_t o_msg1[] = {0x0F, 0x38, 0xC8};
+        static const uint8_t o_msg2[] = {0x0F, 0x38, 0xC9};
+        static const uint8_t o_movdq_ld[] = {0x0F, 0x6F};
+        int is_sse = 1;
+        if (!strcmp(mn, "pxor")) { opb = o_pxor; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "paddd")) { opb = o_paddd; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "psubd")) { opb = o_psubd; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "pand")) { opb = o_pand; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "pandn")) { opb = o_pandn; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "por")) { opb = o_por; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "pshufb")) { opb = o_pshufb; n_op = 3; legacy = 0x66; }
+        else if (!strcmp(mn, "sha256msg1")) { opb = o_msg1; n_op = 3; }
+        else if (!strcmp(mn, "sha256msg2")) { opb = o_msg2; n_op = 3; }
+        else if (!strcmp(mn, "movdqu")) { opb = o_movdq_ld; n_op = 2; legacy = 0xF3; is_store = 1; }
+        else if (!strcmp(mn, "movdqa")) { opb = o_movdq_ld; n_op = 2; legacy = 0x66; is_store = 1; }
+        else { is_sse = 0; }
+        if (is_sse && nops == 2) {
+            uint8_t xd, xs, base;
+            int32_t disp;
+            int dx = nasm_xmm_c(ops[0], &xd);
+            int sx = nasm_xmm_c(ops[1], &xs);
+            if (is_store && !dx && sx && nasm_memop_c(ops[0], &base, &disp)) {
+                static const uint8_t o_st[] = {0x0F, 0x7F};
+                nasm_emit_opbytes(b, o_st, 2, legacy, xs >= 8, base >= 8);
+                nasm_emit_modrm_mem(b, xs, base, disp);
+                return 1;
+            }
+            if (!dx) { return 0; }
+            if (sx) {
+                nasm_emit_opbytes(b, opb, n_op, legacy, xs >= 8, xd >= 8);
+                buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (xs & 7)));
+                return 1;
+            }
+            if (nasm_memop_c(ops[1], &base, &disp)) {
+                nasm_emit_opbytes(b, opb, n_op, legacy, xd >= 8, base >= 8);
+                nasm_emit_modrm_mem(b, xd, base, disp);
+                return 1;
+            }
+            return 0;
+        }
+    }
     return 0;
 }
 
@@ -6955,6 +7282,9 @@ static void compile_nasm(Gen* g, WStr code) {
             continue;
         }
         size_t before = b->len;
+        if (nasm_try_generic(g, t)) {
+            continue;
+        }
         if (strcmp(t, "syscall") == 0) {
             buf_u8(b, 0x0F); buf_u8(b, 0x05);
         } else if (strcmp(t, "pause") == 0) {
@@ -7017,29 +7347,36 @@ static void compile_nasm(Gen* g, WStr code) {
                 } else if (strspn(src, "0123456789-") == strlen(src) && *src) {
                     long value = strtol(src, NULL, 10);
                     if (dsize == 8) {
-                        buf_u8(b, 0x48); buf_u8(b, 0xC7); buf_u8(b, (uint8_t)(0xC0 | dreg));
+                        buf_u8(b, (uint8_t)(0x48 | (dreg >= 8 ? 1 : 0))); buf_u8(b, 0xC7); buf_u8(b, (uint8_t)(0xC0 | (dreg & 7)));
                         buf_u32(b, (uint32_t)(int32_t)value);
                     } else if (dsize == 4) {
-                        buf_u8(b, (uint8_t)(0xB8 | dreg));
+                        if (dreg >= 8) { buf_u8(b, 0x41); }
+                        buf_u8(b, (uint8_t)(0xB8 | (dreg & 7)));
                         buf_u32(b, (uint32_t)(int32_t)value);
                     } else if (dsize == 2) {
-                        buf_u8(b, 0x66); buf_u8(b, (uint8_t)(0xB8 | dreg));
+                        buf_u8(b, 0x66);
+                        if (dreg >= 8) { buf_u8(b, 0x41); }
+                        buf_u8(b, (uint8_t)(0xB8 | (dreg & 7)));
                         buf_u16(b, (uint16_t)value);
                     } else {
-                        buf_u8(b, (uint8_t)(0xB0 | dreg));
+                        if (dreg >= 8) { buf_u8(b, (uint8_t)(0x40 | 1)); }
+                        buf_u8(b, (uint8_t)(0xB0 | (dreg & 7)));
                         buf_u8(b, (uint8_t)value);
                     }
                 } else if (nasm_reg_size(wstr_lit(src), &sreg, &ssize)) {
+                    uint8_t rex = (uint8_t)(0x40 | (dsize == 8 ? 8 : 0) | (sreg >= 8 ? 4 : 0) | (dreg >= 8 ? 1 : 0));
+                    if (dsize == 2) {
+                        buf_u8(b, 0x66);
+                    }
+                    if (rex != 0x40) {
+                        buf_u8(b, rex);
+                    }
                     if (dsize == 1) {
                         buf_u8(b, 0x88);
-                    } else if (dsize == 2) {
-                        buf_u8(b, 0x66); buf_u8(b, 0x89);
-                    } else if (dsize == 4) {
-                        buf_u8(b, 0x89);
                     } else {
-                        buf_u8(b, 0x48); buf_u8(b, 0x89);
+                        buf_u8(b, 0x89);
                     }
-                    buf_u8(b, (uint8_t)(0xC0 | (sreg << 3) | dreg));
+                    buf_u8(b, (uint8_t)(0xC0 | ((sreg & 7) << 3) | (dreg & 7)));
                 }
             }
         }
