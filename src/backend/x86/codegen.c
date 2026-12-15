@@ -7203,10 +7203,11 @@ static int nasm_try_generic(Gen* g, char* t) {
             return 1;
         }
         if (nasm_reg_size(wstr_lit(ops[0]), &sg, &ssz) && nasm_xmm_c(ops[1], &xd)) {
+            /* MOVD r32, xmm: reg field is the xmm source, rm is the GP dest */
             buf_u8(b, 0x66);
-            nasm_emit_rex(b, 0, sg >= 8, xd >= 8);
+            nasm_emit_rex(b, 0, xd >= 8, sg >= 8);
             buf_u8(b, 0x0F); buf_u8(b, 0x7E);
-            buf_u8(b, (uint8_t)(0xC0 | ((sg & 7) << 3) | (xd & 7)));
+            buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (sg & 7)));
             return 1;
         }
         return 0;
