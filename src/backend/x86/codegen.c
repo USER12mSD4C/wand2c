@@ -7062,6 +7062,19 @@ static int nasm_try_generic(Gen* g, char* t) {
     if (t[mi] == '\0') { return 0; }
     char* ops[4];
     int nops = nasm_split_ops(t + mi + 1, ops, 4);
+    /* Unary not/neg reg (single operand: must run before the nops<2 guard) */
+    if ((!strcmp(mn, "not") || !strcmp(mn, "neg")) && nops == 1) {
+        uint8_t dreg;
+        uint32_t dsize;
+        uint8_t digit = !strcmp(mn, "not") ? 2 : 3;
+        if (!nasm_reg_size(wstr_lit(ops[0]), &dreg, &dsize)) { return 0; }
+        if (dsize == 1) { return 0; }
+        if (dsize == 2) { buf_u8(b, 0x66); }
+        nasm_emit_rex(b, dsize == 8, 0, dreg >= 8);
+        buf_u8(b, 0xF7);
+        buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (dreg & 7)));
+        return 1;
+    }
     if (nops < 2) { return 0; }
     /* mov reg, [reg+disp] / mov [reg+disp], reg (GP memory forms) */
     if (!strcmp(mn, "mov") && nops == 2) {
@@ -7121,6 +7134,26 @@ static int nasm_try_generic(Gen* g, char* t) {
                 return 1;
             }
             return 0;
+        }
+    }
+    /* Unary not/neg reg */
+    {
+        uint8_t digit = 0;
+        int is_unary = 1;
+        if (!strcmp(mn, "not")) { digit = 2; }
+        else if (!strcmp(mn, "neg")) { digit = 3; }
+        else { is_unary = 0; }
+        if (is_unary) {
+            uint8_t dreg;
+            uint32_t dsize;
+            if (nops != 1) { return 0; }
+            if (!nasm_reg_size(wstr_lit(ops[0]), &dreg, &dsize)) { return 0; }
+            if (dsize == 1) { return 0; }
+            if (dsize == 2) { buf_u8(b, 0x66); }
+            nasm_emit_rex(b, dsize == 8, 0, dreg >= 8);
+            buf_u8(b, 0xF7);
+            buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (dreg & 7)));
+            return 1;
         }
     }
     /* Shifts by imm8: rol/ror/shl/shr/sar reg, imm */
