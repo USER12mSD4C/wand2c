@@ -7280,7 +7280,7 @@ static int nasm_try_generic(Gen* g, char* t) {
         if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
         if (!nasm_imm_full(ops[2], &imm)) { return 0; }
         if (nasm_xmm_c(ops[1], &xs)) {
-            nasm_emit_opbytes(b, opb, 2, 0x66, xs >= 8, xd >= 8);
+            nasm_emit_opbytes(b, opb, 2, 0x66, xd >= 8, xs >= 8);
             buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (xs & 7)));
             buf_u8(b, (uint8_t)imm);
             return 1;
@@ -7341,7 +7341,7 @@ static int nasm_try_generic(Gen* g, char* t) {
             }
             if (!dx) { return 0; }
             if (sx) {
-                nasm_emit_opbytes(b, opb, n_op, legacy, xs >= 8, xd >= 8);
+                nasm_emit_opbytes(b, opb, n_op, legacy, xd >= 8, xs >= 8);
                 buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (xs & 7)));
                 return 1;
             }
