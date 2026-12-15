@@ -7222,7 +7222,7 @@ static int nasm_try_generic(Gen* g, char* t) {
         static const uint8_t o_pandn[] = {0x0F, 0xDF};
         static const uint8_t o_por[] = {0x0F, 0xEB};
         static const uint8_t o_pshufb[] = {0x0F, 0x38, 0x00};
-        static const uint8_t o_msg1[] = {0x0F, 0x38, 0xC8};
+        static const uint8_t o_msg1[] = {0x0F, 0x38, 0xCC};
         static const uint8_t o_msg2[] = {0x0F, 0x38, 0xCD};
         static const uint8_t o_movdq_ld[] = {0x0F, 0x6F};
         int is_sse = 1;
