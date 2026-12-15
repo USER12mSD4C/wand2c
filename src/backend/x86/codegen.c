@@ -7075,6 +7075,17 @@ static int nasm_try_generic(Gen* g, char* t) {
         buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (dreg & 7)));
         return 1;
     }
+    /* Unary bswap reg (0F C8+rd; REX.W for 64-bit) */
+    if (!strcmp(mn, "bswap") && nops == 1) {
+        uint8_t dreg;
+        uint32_t dsize;
+        if (!nasm_reg_size(wstr_lit(ops[0]), &dreg, &dsize)) { return 0; }
+        if (dsize != 4 && dsize != 8) { return 0; }
+        nasm_emit_rex(b, dsize == 8, 0, dreg >= 8);
+        buf_u8(b, 0x0F);
+        buf_u8(b, (uint8_t)(0xC8 | (dreg & 7)));
+        return 1;
+    }
     if (nops < 2) { return 0; }
     /* mov reg, [reg+disp] / mov [reg+disp], reg (GP memory forms) */
     if (!strcmp(mn, "mov") && nops == 2) {
