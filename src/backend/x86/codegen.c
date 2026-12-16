@@ -7329,16 +7329,18 @@ static int nasm_try_generic(Gen* g, char* t) {
         }
         return 0;
     }
-    /* pinsrd xmm, r32, imm8 */
-    if (!strcmp(mn, "pinsrd") && nops == 3) {
+    /* pinsrd xmm, r32, imm8 / pinsrq xmm, r64, imm8 (REX.W form) */
+    if ((!strcmp(mn, "pinsrd") || !strcmp(mn, "pinsrq")) && nops == 3) {
+        int isq = !strcmp(mn, "pinsrq");
         uint8_t xd, sg;
         uint32_t ssz;
         long imm;
         if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
         if (!nasm_reg_size(wstr_lit(ops[1]), &sg, &ssz)) { return 0; }
+        if (isq && ssz != 8) { return 0; }
         if (!nasm_imm_full(ops[2], &imm)) { return 0; }
         buf_u8(b, 0x66);
-        nasm_emit_rex(b, 0, xd >= 8, sg >= 8);
+        nasm_emit_rex(b, isq, xd >= 8, sg >= 8);
         buf_u8(b, 0x0F); buf_u8(b, 0x3A); buf_u8(b, 0x22);
         buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (sg & 7)));
         buf_u8(b, (uint8_t)imm);
@@ -7351,15 +7353,18 @@ static int nasm_try_generic(Gen* g, char* t) {
         if (!strcmp(mn, "psrld")) { digit = 2; }
         else if (!strcmp(mn, "psrad")) { digit = 4; }
         else if (!strcmp(mn, "pslld")) { digit = 6; }
+        else if (!strcmp(mn, "psrlq")) { digit = 2; }
+        else if (!strcmp(mn, "psllq")) { digit = 6; }
         else { is_pshift = 0; }
         if (is_pshift && nops == 2) {
             uint8_t xd;
             long imm;
+            int isq = !strcmp(mn, "psrlq") || !strcmp(mn, "psllq");
             if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
             if (!nasm_imm_full(ops[1], &imm)) { return 0; }
             buf_u8(b, 0x66);
             nasm_emit_rex(b, 0, 0, xd >= 8);
-            buf_u8(b, 0x0F); buf_u8(b, 0x72);
+            buf_u8(b, 0x0F); buf_u8(b, isq ? 0x73 : 0x72);
             buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (xd & 7)));
             buf_u8(b, (uint8_t)imm);
             return 1;
@@ -7420,6 +7425,8 @@ static int nasm_try_generic(Gen* g, char* t) {
         static const uint8_t o_pxor[] = {0x0F, 0xEF};
         static const uint8_t o_paddd[] = {0x0F, 0xFE};
         static const uint8_t o_pcmpeqb[] = {0x0F, 0x74};
+        static const uint8_t o_punpcklqdq[] = {0x0F, 0x6C};
+        static const uint8_t o_punpckhqdq[] = {0x0F, 0x6D};
         static const uint8_t o_paddq[] = {0x0F, 0xD4};
         static const uint8_t o_psubd[] = {0x0F, 0xFA};
         static const uint8_t o_pand[] = {0x0F, 0xDB};
@@ -7436,6 +7443,8 @@ static int nasm_try_generic(Gen* g, char* t) {
         if (!strcmp(mn, "pxor")) { opb = o_pxor; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "paddd")) { opb = o_paddd; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "pcmpeqb")) { opb = o_pcmpeqb; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpcklqdq")) { opb = o_punpcklqdq; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpckhqdq")) { opb = o_punpckhqdq; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "paddq")) { opb = o_paddq; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "psubd")) { opb = o_psubd; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "pand")) { opb = o_pand; n_op = 2; legacy = 0x66; }
