@@ -7264,6 +7264,32 @@ static int nasm_try_generic(Gen* g, char* t) {
             return 1;
         }
     }
+    /* popcnt dst, src (GP) */
+    if (!strcmp(mn, "popcnt") && nops == 2) {
+        uint8_t dd, ss;
+        uint32_t dsz, ssz;
+        if (!nasm_reg_size(wstr_lit(ops[0]), &dd, &dsz)) { return 0; }
+        if (!nasm_reg_size(wstr_lit(ops[1]), &ss, &ssz)) { return 0; }
+        if (dsz != 4 && dsz != 8) { return 0; }
+        buf_u8(b, 0xF3);
+        nasm_emit_rex(b, dsz == 8, dd >= 8, ss >= 8);
+        buf_u8(b, 0x0F); buf_u8(b, 0xB8);
+        buf_u8(b, (uint8_t)(0xC0 | ((dd & 7) << 3) | (ss & 7)));
+        return 1;
+    }
+    /* pmovmskb GP, xmm */
+    if (!strcmp(mn, "pmovmskb") && nops == 2) {
+        uint8_t gd, xd;
+        uint32_t gsz;
+        if (!nasm_reg_size(wstr_lit(ops[0]), &gd, &gsz)) { return 0; }
+        if (!nasm_xmm_c(ops[1], &xd)) { return 0; }
+        if (gsz != 4 && gsz != 8) { return 0; }
+        buf_u8(b, 0x66);
+        nasm_emit_rex(b, gsz == 8, gd >= 8, xd >= 8);
+        buf_u8(b, 0x0F); buf_u8(b, 0xD7);
+        buf_u8(b, (uint8_t)(0xC0 | ((gd & 7) << 3) | (xd & 7)));
+        return 1;
+    }
     /* movd xmm, r32 / movd r32, xmm; movq forms are the REX.W versions */
     if ((!strcmp(mn, "movd") || !strcmp(mn, "movq")) && nops == 2) {
         int isq = !strcmp(mn, "movq");
@@ -7378,6 +7404,7 @@ static int nasm_try_generic(Gen* g, char* t) {
         int is_store = 0;
         static const uint8_t o_pxor[] = {0x0F, 0xEF};
         static const uint8_t o_paddd[] = {0x0F, 0xFE};
+        static const uint8_t o_pcmpeqb[] = {0x0F, 0x74};
         static const uint8_t o_paddq[] = {0x0F, 0xD4};
         static const uint8_t o_psubd[] = {0x0F, 0xFA};
         static const uint8_t o_pand[] = {0x0F, 0xDB};
@@ -7393,6 +7420,7 @@ static int nasm_try_generic(Gen* g, char* t) {
         int is_sse = 1;
         if (!strcmp(mn, "pxor")) { opb = o_pxor; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "paddd")) { opb = o_paddd; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "pcmpeqb")) { opb = o_pcmpeqb; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "paddq")) { opb = o_paddq; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "psubd")) { opb = o_psubd; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "pand")) { opb = o_pand; n_op = 2; legacy = 0x66; }
