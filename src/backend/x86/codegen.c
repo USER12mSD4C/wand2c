@@ -6919,6 +6919,7 @@ static int nasm_reg_size(WStr s, uint8_t* reg, uint32_t* size) {
     if (wstr_eq_c(s, "rbx")) { *reg = 3; *size = 8; return 1; }
     if (wstr_eq_c(s, "rsi")) { *reg = 6; *size = 8; return 1; }
     if (wstr_eq_c(s, "rdi")) { *reg = 7; *size = 8; return 1; }
+    if (wstr_eq_c(s, "rbp")) { *reg = 5; *size = 8; return 1; }
     /* Documented rdtsc example uses eax/edx; accept all narrow aliases. */
     if (wstr_eq_c(s, "eax")) { *reg = 0; *size = 4; return 1; }
     if (wstr_eq_c(s, "ecx")) { *reg = 1; *size = 4; return 1; }
@@ -6926,12 +6927,14 @@ static int nasm_reg_size(WStr s, uint8_t* reg, uint32_t* size) {
     if (wstr_eq_c(s, "ebx")) { *reg = 3; *size = 4; return 1; }
     if (wstr_eq_c(s, "esi")) { *reg = 6; *size = 4; return 1; }
     if (wstr_eq_c(s, "edi")) { *reg = 7; *size = 4; return 1; }
+    if (wstr_eq_c(s, "ebp")) { *reg = 5; *size = 4; return 1; }
     if (wstr_eq_c(s, "ax")) { *reg = 0; *size = 2; return 1; }
     if (wstr_eq_c(s, "cx")) { *reg = 1; *size = 2; return 1; }
     if (wstr_eq_c(s, "dx")) { *reg = 2; *size = 2; return 1; }
     if (wstr_eq_c(s, "bx")) { *reg = 3; *size = 2; return 1; }
     if (wstr_eq_c(s, "si")) { *reg = 6; *size = 2; return 1; }
     if (wstr_eq_c(s, "di")) { *reg = 7; *size = 2; return 1; }
+    if (wstr_eq_c(s, "bp")) { *reg = 5; *size = 2; return 1; }
     if (wstr_eq_c(s, "al")) { *reg = 0; *size = 1; return 1; }
     if (wstr_eq_c(s, "cl")) { *reg = 1; *size = 1; return 1; }
     if (wstr_eq_c(s, "dl")) { *reg = 2; *size = 1; return 1; }
