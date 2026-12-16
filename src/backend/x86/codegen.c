@@ -7220,6 +7220,18 @@ static int nasm_try_generic(Gen* g, char* t) {
                 else { buf_u32(b, (uint32_t)(int32_t)imm); }
                 return 1;
             }
+            {
+                uint8_t base;
+                int32_t disp;
+                if (nasm_memop_c(ops[1], &base, &disp)) {
+                    /* ALU reg, [reg+disp]: reg field is the GP dest */
+                    if (dsize == 2) { buf_u8(b, 0x66); }
+                    nasm_emit_rex(b, dsize == 8, dreg >= 8, base >= 8);
+                    buf_u8(b, (uint8_t)(op + 2));
+                    nasm_emit_modrm_mem(b, dreg, base, disp);
+                    return 1;
+                }
+            }
             return 0;
         }
     }
