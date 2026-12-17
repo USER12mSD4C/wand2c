@@ -360,6 +360,14 @@ export fn sys_umask(u64 mask) -> u64 {
     return(syscall1(95, mask));
 }
 
+export fn sys_flock(u64 fd, u64 operation) -> u64 {
+    return(syscall2(73, fd, operation));
+}
+
+export fn sys_setsockopt(u64 fd, u64 level, u64 optname, u8* val, u64 len) -> u64 {
+    return(syscall5(366, fd, level, optname, val, len));
+}
+
 export fn sys_gettimeofday(u8* tv, u8* tz) -> u64 {
     return(syscall2(96, tv, tz));
 }

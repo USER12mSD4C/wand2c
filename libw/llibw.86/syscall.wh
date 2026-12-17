@@ -89,6 +89,8 @@ extern fn sys_fchmod(u64 fd, u64 mode) -> u64;
 extern fn sys_fchown(u64 fd, u64 uid, u64 gid) -> u64;
 extern fn sys_lchown(u8* path, u64 uid, u64 gid) -> u64;
 extern fn sys_umask(u64 mask) -> u64;
+extern fn sys_flock(u64 fd, u64 operation) -> u64;
+extern fn sys_setsockopt(u64 fd, u64 level, u64 optname, u8* val, u64 len) -> u64;
 extern fn sys_gettimeofday(u8* tv, u8* tz) -> u64;
 extern fn sys_sysinfo(u8* info) -> u64;
 extern fn sys_getppid() -> u64;
