@@ -353,8 +353,32 @@ impl TypeChecker {
                 Ok(lt.or(rt))
             }
             Expr::Call { name, args } => {
-                for arg in args {
-                    let _ = self.infer_expr(arg, env)?;
+                for (idx, arg) in args.iter().enumerate() {
+                    // Type-taking builtins: sizeof(T)/alignof(T) take a
+                    // type name (parsed as a variable-like identifier);
+                    // offsetof/fieldsof/nameof/versionof take a type and
+                    // field names. Those arguments are not value
+                    // references and must not be inferred as variables.
+                    let type_arg = match name.as_str() {
+                        "sizeof" | "alignof" => {
+                            idx == 0
+                                && matches!(
+                                    arg,
+                                    Expr::Variable(tn)
+                                    if matches!(
+                                        tn.as_str(),
+                                        "u8" | "u16" | "u32" | "u64" | "i8" | "i16"
+                                            | "i32" | "i64" | "f64" | "void"
+                                    ) || self.structs.contains_key(tn)
+                                        || self.typedefs.contains_key(tn)
+                                )
+                        }
+                        "offsetof" | "fieldsof" | "nameof" | "versionof" => true,
+                        _ => false,
+                    };
+                    if !type_arg {
+                        let _ = self.infer_expr(arg, env)?;
+                    }
                 }
                 if let Some(func) = self.functions.get(name) {
                     if let Some(ret) = func.return_types.first() {
@@ -362,6 +386,7 @@ impl TypeChecker {
                     }
                 }
                 Ok(match name.as_str() {
+                    "sizeof" | "alignof" | "offsetof" => Some(DataType::U64),
                     "printf" => Some(DataType::I32),
                     "atoi" | "strlen" => Some(DataType::U64),
                     "mloc" | "bmloc" | "malloc" => {
