@@ -929,34 +929,42 @@ impl Parser {
             Token::Return => {
                 self.step();
 
-                if self.current_token != Token::LParen {
-                    if self.current_token == Token::Semicolon {
-                        self.step();
-                    }
-
+                if self.current_token == Token::Semicolon {
+                    self.step();
                     return Ok(Stmt::Return(vec![(DataType::U64, Expr::Number(0))]));
                 }
 
-                self.step();
-
                 let mut return_vals = Vec::new();
 
-                while self.current_token != Token::RParen && self.current_token != Token::EOF {
-                    let dt = if self.is_current_token_type() {
-                        self.parse_data_type()?
-                    } else {
-                        DataType::Void
-                    };
-
-                    let val_expr = self.parse_expr()?;
-                    return_vals.push((dt, val_expr));
-
-                    if self.current_token == Token::Comma {
-                        self.step();
+                if self.current_token == Token::LParen {
+                    self.step();
+                    while self.current_token != Token::RParen && self.current_token != Token::EOF {
+                        let dt = if self.is_current_token_type() {
+                            self.parse_data_type()?
+                        } else {
+                            DataType::Void
+                        };
+                        let val_expr = self.parse_expr()?;
+                        return_vals.push((dt, val_expr));
+                        if self.current_token == Token::Comma {
+                            self.step();
+                        }
+                    }
+                    self.step();
+                } else {
+                    // C-style `return expr;` / `return a, b;`.  The expression
+                    // must be consumed; previously an unparenthesized value was
+                    // dropped and the statement became a bare `return 0`.
+                    loop {
+                        let val_expr = self.parse_expr()?;
+                        return_vals.push((DataType::Void, val_expr));
+                        if self.current_token == Token::Comma {
+                            self.step();
+                            continue;
+                        }
+                        break;
                     }
                 }
-
-                self.step();
 
                 if self.current_token == Token::Semicolon {
                     self.step();
