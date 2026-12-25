@@ -7394,6 +7394,28 @@ static int nasm_try_generic(Gen* g, char* t) {
         buf_u8(b, (uint8_t)(0xC0 | ((da & 7) << 3) | (sb & 7)));
         return 1;
     }
+    /* pclmulqdq xmm, xmm|[mem], imm8 */
+    if (!strcmp(mn, "pclmulqdq") && nops == 3) {
+        uint8_t xd, xs, base;
+        long imm;
+        int32_t disp;
+        static const uint8_t opb[] = {0x0F, 0x3A, 0x44};
+        if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
+        if (!nasm_imm_full(ops[2], &imm)) { return 0; }
+        if (nasm_xmm_c(ops[1], &xs)) {
+            nasm_emit_opbytes(b, opb, 3, 0x66, xd >= 8, xs >= 8);
+            buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (xs & 7)));
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+        if (nasm_memop_c(ops[1], &base, &disp)) {
+            nasm_emit_opbytes(b, opb, 3, 0x66, xd >= 8, base >= 8);
+            nasm_emit_modrm_mem(b, xd, base, disp);
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+        return 0;
+    }
     /* pshufd xmm, xmm|[mem], imm8 */
     if (!strcmp(mn, "pshufd") && nops == 3) {
         uint8_t xd, xs, base;
@@ -7497,10 +7519,63 @@ static void compile_nasm(Gen* g, WStr code) {
     copy[code.len] = '\0';
 
     char* save = NULL;
+    /* Backwards-only local labels for ::nasm:: loops: "name:" records the
+       current offset, "jXX name" emits a rel32 branch (target already known). */
+    char lab_names[32][64];
+    size_t lab_offs[32];
+    int nlab = 0;
     for (char* line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char* t = trim_line(line);
         if (!*t) {
             continue;
+        }
+        size_t tlen = strlen(t);
+        if (tlen >= 2 && t[tlen - 1] == ':' && strchr(t, ' ') == NULL && strchr(t, '\t') == NULL) {
+            if (nlab < 32) {
+                size_t nl = tlen - 1 < 63 ? tlen - 1 : 63;
+                memcpy(lab_names[nlab], t, nl);
+                lab_names[nlab][nl] = '\0';
+                lab_offs[nlab] = b->len;
+                nlab++;
+            }
+            continue;
+        }
+        {
+            static const struct { const char* mn; int cc; } jtab[] = {
+                {"jmp", -1}, {"jb", 2}, {"jae", 3}, {"je", 4}, {"jne", 5},
+                {"jbe", 6}, {"ja", 7}, {"jl", 12}, {"jge", 13}, {"jle", 14}, {"jg", 15},
+            };
+            int handled = 0;
+            for (size_t ji = 0; ji < sizeof(jtab) / sizeof(jtab[0]); ji++) {
+                size_t ml = strlen(jtab[ji].mn);
+                if (strncmp(t, jtab[ji].mn, ml) == 0 && (t[ml] == ' ' || t[ml] == '\t')) {
+                    char* lab = trim_line(t + ml);
+                    for (int li = 0; li < nlab; li++) {
+                        if (strcmp(lab, lab_names[li]) == 0) {
+                            int32_t rel;
+                            if (jtab[ji].cc < 0) {
+                                rel = (int32_t)lab_offs[li] - (int32_t)(b->len + 5);
+                                buf_u8(b, 0xE9);
+                            } else {
+                                rel = (int32_t)lab_offs[li] - (int32_t)(b->len + 6);
+                                buf_u8(b, 0x0F);
+                                buf_u8(b, (uint8_t)(0x80 | jtab[ji].cc));
+                            }
+                            buf_u32(b, (uint32_t)rel);
+                            handled = 1;
+                            break;
+                        }
+                    }
+                    if (!handled) {
+                        fprintf(stderr, "[wand2c] warning: ::nasm:: branch to unknown/forward label '%s'\n", lab);
+                        handled = 1; /* consumed; emit nothing (would be wrong code, but loud) */
+                    }
+                    break;
+                }
+            }
+            if (handled) {
+                continue;
+            }
         }
         size_t before = b->len;
         if (nasm_try_generic(g, t)) {
