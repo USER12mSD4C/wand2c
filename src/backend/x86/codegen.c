@@ -7037,13 +7037,17 @@ static void nasm_emit_rex(Buf* b, int w, int r_ext, int b_ext) {
 
 static void nasm_emit_modrm_mem(Buf* b, uint8_t regf, uint8_t base, int32_t disp) {
     uint8_t rm = base & 7;
+    int need_sib = (rm == 4); /* rsp/r12 base requires SIB byte (scale0, no index, base) */
     if (disp == 0 && rm != 5) {
         buf_u8(b, (uint8_t)(0x00 | ((regf & 7) << 3) | rm));
+        if (need_sib) { buf_u8(b, 0x24); }
     } else if (disp >= -128 && disp <= 127) {
         buf_u8(b, (uint8_t)(0x40 | ((regf & 7) << 3) | rm));
+        if (need_sib) { buf_u8(b, 0x24); }
         buf_u8(b, (uint8_t)disp);
     } else {
         buf_u8(b, (uint8_t)(0x80 | ((regf & 7) << 3) | rm));
+        if (need_sib) { buf_u8(b, 0x24); }
         buf_u32(b, (uint32_t)disp);
     }
 }
@@ -7590,6 +7594,12 @@ static int nasm_try_generic(Gen* g, char* t) {
         static const uint8_t o_pcmpeqb[] = {0x0F, 0x74};
         static const uint8_t o_punpcklqdq[] = {0x0F, 0x6C};
         static const uint8_t o_punpckhqdq[] = {0x0F, 0x6D};
+        static const uint8_t o_punpcklbw[] = {0x0F, 0x60};
+        static const uint8_t o_punpcklwd[] = {0x0F, 0x61};
+        static const uint8_t o_punpckhwd[] = {0x0F, 0x69};
+        static const uint8_t o_punpckhbw[] = {0x0F, 0x68};
+        static const uint8_t o_punpckldq[] = {0x0F, 0x62};
+        static const uint8_t o_punpckhdq[] = {0x0F, 0x63};
         static const uint8_t o_paddq[] = {0x0F, 0xD4};
         static const uint8_t o_psubd[] = {0x0F, 0xFA};
         static const uint8_t o_pand[] = {0x0F, 0xDB};
@@ -7608,6 +7618,12 @@ static int nasm_try_generic(Gen* g, char* t) {
         else if (!strcmp(mn, "pcmpeqb")) { opb = o_pcmpeqb; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "punpcklqdq")) { opb = o_punpcklqdq; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "punpckhqdq")) { opb = o_punpckhqdq; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpcklbw")) { opb = o_punpcklbw; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpcklwd")) { opb = o_punpcklwd; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpckhwd")) { opb = o_punpckhwd; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpckhbw")) { opb = o_punpckhbw; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpckldq")) { opb = o_punpckldq; n_op = 2; legacy = 0x66; }
+        else if (!strcmp(mn, "punpckhdq")) { opb = o_punpckhdq; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "paddq")) { opb = o_paddq; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "psubd")) { opb = o_psubd; n_op = 2; legacy = 0x66; }
         else if (!strcmp(mn, "pand")) { opb = o_pand; n_op = 2; legacy = 0x66; }
