@@ -6976,6 +6976,37 @@ static int nasm_xmm_c(const char* s, uint8_t* reg) {
     return nasm_xmm_reg(wstr_lit(s), reg);
 }
 
+/* Vector register: xmmN (L=0) or ymmN (L=1), N=0..15 */
+static int nasm_vec_reg(const char* s, uint8_t* reg, int* is256) {
+    size_t n = strlen(s);
+    int isy;
+    size_t i0;
+    if (n >= 4 && s[0] == 'x' && s[1] == 'm' && s[2] == 'm') { isy = 0; i0 = 3; }
+    else if (n >= 4 && s[0] == 'y' && s[1] == 'm' && s[2] == 'm') { isy = 1; i0 = 3; }
+    else { return 0; }
+    int v = 0;
+    for (size_t i = i0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') { return 0; }
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v > 15) { return 0; }
+    *reg = (uint8_t)v;
+    *is256 = isy;
+    return 1;
+}
+
+/* Emit 3-byte VEX prefix. pp: 0=none,1=66,2=F3,3=F2. src1/inv is the
+   first-source register (stored ones-complement in vvvv); pass 16 for the
+   "unused" encoding 1111. r_ext/b_ext: 1 if reg/rm field needs extension. */
+static void nasm_emit_vex(Buf* b, int map, int w, int src1, int is256, int pp, int r_ext, int b_ext) {
+    uint8_t b2 = (uint8_t)((r_ext ? 0 : 0x80) | 0x40 | (b_ext ? 0 : 0x20) | (map & 0x1F));
+    uint8_t vvvv = (src1 >= 16) ? 0xF : (uint8_t)((~src1) & 0xF);
+    uint8_t b3 = (uint8_t)((w ? 0x80 : 0) | (vvvv << 3) | (is256 ? 4 : 0) | (pp & 3));
+    buf_u8(b, 0xC4);
+    buf_u8(b, b2);
+    buf_u8(b, b3);
+}
+
 static int nasm_memop_c(const char* s, uint8_t* base, int32_t* disp) {
     size_t n = strlen(s);
     if (n < 3 || s[0] != '[' || s[n - 1] != ']') { return 0; }
@@ -7355,11 +7386,13 @@ static int nasm_try_generic(Gen* g, char* t) {
         else if (!strcmp(mn, "pslld")) { digit = 6; }
         else if (!strcmp(mn, "psrlq")) { digit = 2; }
         else if (!strcmp(mn, "psllq")) { digit = 6; }
+        else if (!strcmp(mn, "psrldq")) { digit = 3; }
+        else if (!strcmp(mn, "pslldq")) { digit = 7; }
         else { is_pshift = 0; }
         if (is_pshift && nops == 2) {
             uint8_t xd;
             long imm;
-            int isq = !strcmp(mn, "psrlq") || !strcmp(mn, "psllq");
+            int isq = !strcmp(mn, "psrlq") || !strcmp(mn, "psllq") || !strcmp(mn, "psrldq") || !strcmp(mn, "pslldq");
             if (!nasm_xmm_c(ops[0], &xd)) { return 0; }
             if (!nasm_imm_full(ops[1], &imm)) { return 0; }
             buf_u8(b, 0x66);
@@ -7393,6 +7426,100 @@ static int nasm_try_generic(Gen* g, char* t) {
         buf_u8(b, 0x0F); buf_u8(b, 0x38); buf_u8(b, 0xCB);
         buf_u8(b, (uint8_t)(0xC0 | ((da & 7) << 3) | (sb & 7)));
         return 1;
+    }
+    /* (vzeroupper is handled in compile_nasm's legacy chain: single-token
+       lines return before reaching this parser) */
+    /* VEX 3-operand ALU ops: vpxor/vpand/vpor/vpaddq vec,vec,vec (+2-op form) */
+    {
+        static const uint8_t o_vpxor[] = {0xEF};
+        static const uint8_t o_vpand[] = {0xDB};
+        static const uint8_t o_vpor[] = {0xEB};
+        static const uint8_t o_vpaddq[] = {0xD4};
+        const uint8_t* vop = NULL;
+        if (!strcmp(mn, "vpxor")) { vop = o_vpxor; }
+        else if (!strcmp(mn, "vpand")) { vop = o_vpand; }
+        else if (!strcmp(mn, "vpor")) { vop = o_vpor; }
+        else if (!strcmp(mn, "vpaddq")) { vop = o_vpaddq; }
+        if (vop && (nops == 3 || nops == 2)) {
+            uint8_t xd, x1, x2;
+            int l1 = 0, l2 = 0, ld = 0;
+            if (!nasm_vec_reg(ops[0], &xd, &ld)) { return 0; }
+            if (nops == 3) {
+                if (!nasm_vec_reg(ops[1], &x1, &l1) || !nasm_vec_reg(ops[2], &x2, &l2)) { return 0; }
+            } else {
+                x1 = xd; l1 = ld;
+                if (!nasm_vec_reg(ops[1], &x2, &l2)) { return 0; }
+            }
+            if (l1 != ld || l2 != ld) { return 0; }
+            nasm_emit_vex(b, 1, 0, x1, ld, 1, xd >= 8, x2 >= 8);
+            buf_u8(b, vop[0]);
+            buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x2 & 7)));
+            return 1;
+        }
+    }
+    /* vpshufb vec,vec,vec (0F38 00) */
+    if (!strcmp(mn, "vpshufb") && nops == 3) {
+        uint8_t xd, x1, x2;
+        int l1 = 0, l2 = 0, ld = 0;
+        if (!nasm_vec_reg(ops[0], &xd, &ld) || !nasm_vec_reg(ops[1], &x1, &l1) || !nasm_vec_reg(ops[2], &x2, &l2)) { return 0; }
+        if (l1 != ld || l2 != ld) { return 0; }
+        nasm_emit_vex(b, 2, 0, x1, ld, 1, xd >= 8, x2 >= 8);
+        buf_u8(b, 0x00); /* 0F38 map is in the VEX prefix; single opcode byte */
+        buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x2 & 7)));
+        return 1;
+    }
+    /* vpsllq/vpsrlq vec,vec,imm (0F73 /6 /2) */
+    if ((!strcmp(mn, "vpsllq") || !strcmp(mn, "vpsrlq")) && nops == 3) {
+        uint8_t xd, xs, base;
+        long imm;
+        int32_t disp = 0;
+        int ls = 0, ld = 0;
+        uint8_t digit = !strcmp(mn, "vpsllq") ? 6 : 2;
+        if (!nasm_vec_reg(ops[0], &xd, &ld)) { return 0; }
+        if (!nasm_imm_full(ops[2], &imm)) { return 0; }
+        if (nasm_vec_reg(ops[1], &xs, &ls)) {
+            if (ls != ld) { return 0; }
+            nasm_emit_vex(b, 1, 1, xd, ld, 1, 0, xs >= 8);
+            buf_u8(b, 0x73);
+            buf_u8(b, (uint8_t)(0xC0 | (digit << 3) | (xs & 7)));
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+        if (nasm_vec_reg(ops[1], &xs, &ls) == 0 && nasm_memop_c(ops[1], &base, &disp)) {
+            nasm_emit_vex(b, 1, 1, xd, ld, 1, 0, base >= 8);
+            buf_u8(b, 0x73);
+            nasm_emit_modrm_mem(b, digit, base, disp);
+            buf_u8(b, (uint8_t)imm);
+            return 1;
+        }
+        return 0;
+    }
+    /* vmovdqu/vmovdqa vec,vec|[mem] (load) and [mem],vec (store) */
+    if ((!strcmp(mn, "vmovdqu") || !strcmp(mn, "vmovdqa")) && nops == 2) {
+        int isdqa = !strcmp(mn, "vmovdqa");
+        uint8_t xd, xs, base;
+        int l1 = 0, l2 = 0;
+        int32_t disp;
+        if (nasm_vec_reg(ops[0], &xd, &l2) && nasm_vec_reg(ops[1], &xs, &l1)) {
+            if (l1 != l2) { return 0; }
+            nasm_emit_vex(b, 1, 0, 16, l2, isdqa ? 1 : 2, xd >= 8, xs >= 8);
+            buf_u8(b, 0x6F);
+            buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (xs & 7)));
+            return 1;
+        }
+        if (nasm_vec_reg(ops[0], &xd, &l2) && nasm_memop_c(ops[1], &base, &disp)) {
+            nasm_emit_vex(b, 1, 0, 16, l2, isdqa ? 1 : 2, xd >= 8, base >= 8);
+            buf_u8(b, 0x6F);
+            nasm_emit_modrm_mem(b, xd, base, disp);
+            return 1;
+        }
+        if (nasm_memop_c(ops[0], &base, &disp) && nasm_vec_reg(ops[1], &xs, &l1)) {
+            nasm_emit_vex(b, 1, 0, 16, l1, isdqa ? 1 : 2, xs >= 8, base >= 8);
+            buf_u8(b, 0x7F);
+            nasm_emit_modrm_mem(b, xs, base, disp);
+            return 1;
+        }
+        return 0;
     }
     /* pclmulqdq xmm, xmm|[mem], imm8 */
     if (!strcmp(mn, "pclmulqdq") && nops == 3) {
@@ -7590,6 +7717,8 @@ static void compile_nasm(Gen* g, WStr code) {
             buf_u8(b, 0x0F); buf_u8(b, 0x31);
         } else if (strcmp(t, "hlt") == 0) {
             buf_u8(b, 0xF4);
+        } else if (strcmp(t, "vzeroupper") == 0) {
+            buf_u8(b, 0xC5); buf_u8(b, 0xF8); buf_u8(b, 0x77);
         } else if (strcmp(t, "nop") == 0) {
             buf_u8(b, 0x90);
         } else if (strcmp(t, "mfence") == 0) {
