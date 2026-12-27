@@ -7468,6 +7468,20 @@ static int nasm_try_generic(Gen* g, char* t) {
         buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (x2 & 7)));
         return 1;
     }
+    /* vpermdq vec,vec,imm (VEX.W1.66.0F38 00, imm8) — 64-bit lane permute */
+    if (!strcmp(mn, "vpermdq") && nops == 3) {
+        uint8_t xd, xs;
+        long imm;
+        int ls = 0, ld = 0;
+        if (!nasm_vec_reg(ops[0], &xd, &ld) || !nasm_vec_reg(ops[1], &xs, &ls)) { return 0; }
+        if (ls != ld) { return 0; }
+        if (!nasm_imm_full(ops[2], &imm)) { return 0; }
+        nasm_emit_vex(b, 3, 1, 16, ld, 1, xd >= 8, xs >= 8); /* 0F3A map */
+        buf_u8(b, 0x00);
+        buf_u8(b, (uint8_t)(0xC0 | ((xd & 7) << 3) | (xs & 7)));
+        buf_u8(b, (uint8_t)imm);
+        return 1;
+    }
     /* vpsllq/vpsrlq vec,vec,imm (0F73 /6 /2) */
     if ((!strcmp(mn, "vpsllq") || !strcmp(mn, "vpsrlq")) && nops == 3) {
         uint8_t xd, xs, base;
